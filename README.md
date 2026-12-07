@@ -1,0 +1,104 @@
+# `mgu-bt-bridge`
+
+Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units with failed internal Broadcom Bluetooth (`wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`)** USB Bluetooth dongle.
+
+> [!CAUTION]
+> **Hardware / Risk Disclaimer:** MGU head units enforce kernel module signing (`CONFIG_MODULE_SIG_FORCE=y`) and run a strict lifecycle watchdog (`nodestatemanager`). This project runs completely in userspace without kernel modules and without modifying `wicome` or `pss_iuk.cfg`. However, wireless AA also requires bypassing `aapd`'s `Idle` projection gate on your MGU, and modifying system partitions (`mount -o remount,rw /`) carries inherent risk. Never run `systemctl stop/restart aapd` or `wicome` at runtime on an active unit (it triggers a watchdog reboot).
+
+---
+
+## Why This Exists
+On BMW iDrive 7 MGU units, BlueZ and `btusb.ko` are absent and out-of-tree `.ko` drivers cannot be loaded. When the internal Broadcom BCM89359 UART Bluetooth transceiver fails, factory Wireless Android Auto and Bluetooth hands-free calling stop working even though Wi-Fi (`brcmfmac`), `aapd`, `AudioManager`, and `SmartXbar` still run normally.
+
+`mgu-bt-bridge` attaches directly to a **CSR8510 (`0a12:0001`)** USB dongle via `/dev/bus/usb` (`usbfs`) and implements:
+- **HCI / ACL / Link Keys** ([hci.go](hci.go)): CSR8510 controller init, legacy PIN `0000` pairing + persistent link keys (`link_keys.json`), windowed auto-connect paging, and PWF park disconnect.
+- **L2CAP, SDP & RFCOMM** ([l2cap.go](l2cap.go), [sdp.go](sdp.go), [rfcomm.go](rfcomm.go)): Advertises **HFP Hands-Free (`0x111E`, Ch 2)** and **Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, Ch 1)**.
+- **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct.
+- **Full-Duplex Call Audio** ([audio.go](audio.go), [usb.go](usb.go), [am_helper.js](scripts/am_helper.js), [am_alsa_bridge.py](scripts/am_alsa_bridge.py)):
+  - Claims CSR8510 USB Interface `1` altsetting `2` (`0x83`/`0x03` isochronous `17 B/ms` mmap URBs).
+  - Connects `AudioManager` (`0xB020`) via `/usr/bin/node` + `/usr/lib/someip.node` (`uid=13006`) using **`eSimCallSource` (`291`) -> `MediaSink_Front` (`1024`)** (`Telephony Supersede`, pauses FM/DAB Radio during calls and leaves `aapd`'s Gemini/Assistant SmartX devices isolated).
+  - Bridges `8 kHz` SCO PCM <-> `24 kHz` mono `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` via a 6-tap Blackman-windowed sinc FIR upsampler + 7-tap ~3.4 kHz FIR decimator.
+- **BMW SOME/IP Integration** ([pwf.go](pwf.go), [pwf_watcher.js](scripts/pwf_watcher.js), [hfp.go](hfp.go)):
+  - Subscribes as `uid=5000` to `SteeringWheelPushButton` (`0xb505`, `statusTelephoneButton`) to answer incoming calls (`ATA`)—including with in-band ringtone SCO—and hang up active/outgoing calls (`AT+CHUP`).
+  - Subscribes to `VehicleCondition` (`0x1531`) to cleanly disconnect active ACL links and disable scan when parked (`PARKEN` / `STANDFUNKTIONEN`), failing open if unavailable.
+
+---
+
+## Hardware Requirements
+- **Head Unit:** BMW MGU iDrive 7 (`x86_64` Apollo Lake Linux) with root SSH access.
+- **Bluetooth Dongle:** Cambridge Silicon Radio **CSR8510 (`0a12:0001`)**, e.g. **TP-Link UB400 (CSR8510 A10, BT 4.0)**.
+  - *Avoid Realtek/Broadcom adapters (e.g. UB500) unless adding vendor firmware upload.*
+  - Note: Older `Rev=1.34` BT 2.0 CSR dongles force `type=0` narrowband CVSD (`8 kHz`); genuine BT 4.0 `CSR8510 A10` (`LMP 0x06`) hardware is recommended for eSCO (`linkType=2`) and future `mSBC` wideband support ([fix_plan.md](fix_plan.md)).
+- **Android Auto Projection Gate:** Stock `/usr/bin/aapd` remains in `Idle` without native `devicemanager` BT events; deploy a patched `/var/opt/hdshare/aapd_test` binary (`Idle` checks at `0x1650d8` and `0x164fa8` NOPed -> `90 90`, firmware-version dependent) via a `systemd` override rather than overwriting `/usr/bin/aapd`.
+
+---
+
+## Build & Test
+
+Requires Go 1.21+:
+
+```sh
+# Cross-compile for MGU (x86_64 Linux)
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o mgu-bt-bridge .
+
+# Run unit tests (on Linux host or WSL)
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go vet ./...
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
+```
+
+---
+
+## MGU Deployment
+
+1. **Find your unit's Wi-Fi Direct credentials** on the MGU (e.g., check active `p2p-wlan0-0` MAC / `aapd` Wi-Fi configuration for your SSID, WPA2 passphrase, and 5 GHz BSSID).
+2. **Copy the binary and systemd service** to `/var/opt/mgu-bt-bridge/`:
+   ```sh
+   scp mgu-bt-bridge root@<MGU_IP>:/var/opt/mgu-bt-bridge/mgu-bt-bridge
+   ```
+3. **Configure [mgu-bt-bridge.service](mgu-bt-bridge.service)** with your own vehicle flags:
+   ```ini
+   ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge -v -name "BMW XXXXX" -ssid "DIRECT-BMW XXXXX" -psk "YOUR_PSK" -bssid "AA:BB:CC:DD:EE:FF"
+   ```
+4. **Install and enable the service** (mounts `/` read-write briefly to install the unit file, then remounts read-only):
+   ```sh
+   mount -o remount,rw / && \
+   cp mgu-bt-bridge.service /etc/systemd/system/mgu-bt-bridge.service && \
+   chmod 755 /var/opt/mgu-bt-bridge/mgu-bt-bridge && \
+   systemctl daemon-reload && \
+   systemctl enable --now mgu-bt-bridge && \
+   mount -o remount,ro /
+   ```
+5. **View live logs:**
+   ```sh
+   journalctl -u mgu-bt-bridge -f
+   ```
+
+---
+
+## Key CLI Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-name` | `BMW MGU` | Bluetooth Classic advertised device name |
+| `-ssid` / `-psk` / `-bssid` | `DIRECT-BMW-MGU` / empty | Vehicle Wi-Fi Direct AP credentials handed to Android Auto |
+| `-ip` / `-port` | `172.16.222.97` / `7612` | MGU `aapd` listening endpoint |
+| `-keys` | `/var/opt/mgu-bt-bridge/link_keys.json` | Persistent Bluetooth link key store |
+| `-sco-audio` | `true` | Bridge HFP SCO calls to MGU `AudioManager` / `SmartX` |
+| `-am-source` / `-am-sink` | `291` / `1024` | `eSimCallSource` -> `MediaSink_Front` (`274` = `AndroidAutoVoice`) |
+| `-am-play-dev` / `-am-cap-dev` | `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` | SmartX 24 kHz mono ALSA playback/capture devices |
+| `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF) & steering-wheel Phone button |
+| `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531` + `0xb505` + `0xb508`) |
+| `-v` | `false` | Verbose HCI/L2CAP/RFCOMM/HFP/SOME/IP logging |
+
+---
+
+## Roadmap & Rollback
+
+See [fix_plan.md](fix_plan.md) for active roadmap items:
+- Downlink call playback noise / cracking analysis & **TP-Link UB400 (`CSR8510 A10`)** eSCO + `mSBC` (`16 kHz` wideband) support
+- 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
+
+**Uninstall on MGU:**
+```sh
+mount -o remount,rw / && systemctl disable --now mgu-bt-bridge && rm -f /etc/systemd/system/mgu-bt-bridge.service && systemctl daemon-reload && mount -o remount,ro /
+```

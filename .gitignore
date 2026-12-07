@@ -1,0 +1,11 @@
+# Compiled binaries & tests
+mgu-bt-bridge
+mgu-bt-bridge.exe
+aa_trigger_csr
+aa_trigger_csr.exe
+*.test
+*.log
+link_keys.json
+__pycache__/
+*.pyc
+*.env

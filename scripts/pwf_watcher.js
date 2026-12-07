@@ -1,0 +1,431 @@
+"use strict";
+
+// Node 8 compatible SOME/IP watcher for BMW VehicleCondition (PWF) and
+// SteeringWheelPushButton (optional + FrontCCU debug).
+// Emits single-line updates on stdout:
+//   READY <configSource> <hasGetter>
+//   AVAIL <0|1>
+//   PWF <numericState> <stateName>
+//   BTN_READY <configSource>
+//   BTN_AVAIL <0|1>
+//   BTN TEL DOWN|UP
+//   BTNDBG <field> <json>
+//   BTN_ERR <message>
+//   ERR <message>
+// Note: someip.node hangs in C++ atexit destructors on normal exit, breaks
+// process.stdin callbacks, and deadlocks on concurrent buildProxy/init calls.
+// All SOME/IP calls are serialized on fresh setImmediate ticks; stopped via SIGKILL.
+
+const fs = require("fs");
+const path = require("path");
+const someip = require("/usr/lib/someip.node");
+
+const VC_IFACE = "de.bmw.infrastructure.VehicleCondition";
+const VC_FIELD = "VehicleCondition";
+const SWPB_IFACE = "de.bmw.infotainment.controlelements.SteeringWheelPushButton";
+const FCCU_IFACE = "de.bmw.infotainment.controlelements.FrontCCU";
+const CATALOG_PATH = "/etc/oap/someip/someip-interfaces.json";
+const APPMGMT_PATH = "/usr/lib/oap-mainapp/src/AppManagement/AppManagement.js";
+
+const CONDITIONS = {
+  PARKEN_BN_NIO: 1,
+  PARKEN_BN_IO: 2,
+  STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG: 3,
+  WOHNEN: 5,
+  PRUEFEN_ANALYSE_DIAGNOSE: 7,
+  FAHRBEREITSCHAFT_HERSTELLEN: 8,
+  FAHREN: 10,
+  FAHRBEREITSCHAFT_BEENDEN: 12,
+};
+
+const NAMES = {};
+Object.keys(CONDITIONS).forEach((k) => {
+  NAMES[CONDITIONS[k]] = k;
+});
+
+function parseArgs(argv) {
+  const out = {
+    pwf: true,
+    config: "",
+    pollMs: 3000,
+    btn: false,
+    swpbConfig: "",
+    fccuConfig: "",
+    btnDebug: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--pwf" && i + 1 < argv.length) {
+      out.pwf = argv[++i] !== "0";
+    } else if (a === "--config" && i + 1 < argv.length) {
+      out.config = argv[++i];
+    } else if (a === "--poll" && i + 1 < argv.length) {
+      const v = parseInt(argv[++i], 10);
+      if (!isNaN(v) && v >= 0) out.pollMs = v;
+    } else if (a === "--btn" && i + 1 < argv.length) {
+      out.btn = argv[++i] !== "0";
+    } else if (a === "--swpb-config" && i + 1 < argv.length) {
+      out.swpbConfig = argv[++i];
+    } else if (a === "--fccu-config" && i + 1 < argv.length) {
+      out.fccuConfig = argv[++i];
+    } else if (a === "--btn-debug" && i + 1 < argv.length) {
+      out.btnDebug = argv[++i] !== "0";
+    }
+  }
+  return out;
+}
+
+function generateFromCatalog(iface, attrMap) {
+  if (!fs.existsSync(CATALOG_PATH)) {
+    throw new Error("missing " + CATALOG_PATH);
+  }
+  const db = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8"));
+  const ifaceDef = db && db.interfaces && db.interfaces[iface];
+  if (!ifaceDef) {
+    throw new Error(iface + " not present in " + CATALOG_PATH);
+  }
+  if (!fs.existsSync(APPMGMT_PATH)) {
+    throw new Error("missing " + APPMGMT_PATH);
+  }
+  const bundleText = fs.readFileSync(APPMGMT_PATH, "utf8");
+  const m = /"someip-interfaces-generator\/IFConfigGenerator(?:\.js)?":(\d+)/.exec(bundleText);
+  const tail = /,\{\},\[\d+\]\)\s*;?\s*$/;
+  if (!m || !tail.test(bundleText)) {
+    throw new Error("IFConfigGenerator not found in " + APPMGMT_PATH);
+  }
+  const bundleReq = new Function("require", "return " + bundleText.replace(tail, ",{},[])"))(require);
+  const ifGen = bundleReq(m[1]);
+
+  const attrs = {};
+  Object.keys(attrMap).forEach((field) => {
+    const fieldDef = ifaceDef.fields && ifaceDef.fields[field];
+    if (!fieldDef) return;
+    const access = (fieldDef.getter && fieldDef.getter.id ? "r" : "") + (fieldDef.notifier ? "s" : "");
+    if (access) attrs[field] = access;
+  });
+  if (Object.keys(attrs).length === 0) {
+    throw new Error("no matching readable/subscribable fields in " + iface);
+  }
+
+  const manifest = { proxies: {}, services: {} };
+  manifest.proxies[iface] = { instances: ["1"], attributes: attrs };
+  const generated = ifGen.generate(db, manifest);
+  if (!generated || !generated[iface]) {
+    throw new Error("IFConfigGenerator returned no config for " + iface);
+  }
+  return { cfg: generated[iface], source: "catalog" };
+}
+
+function findPrebuiltPaths(iface, preferred) {
+  const fileName = iface.replace(/\./g, "_") + ".json";
+  const candidates = [];
+  if (preferred) candidates.push(preferred);
+  try {
+    const oapRoot = "/var/opt/public/oap";
+    if (fs.existsSync(oapRoot)) {
+      fs.readdirSync(oapRoot).forEach((entry) => {
+        if (entry.indexOf("oap_") === 0) {
+          candidates.push(path.join(oapRoot, entry, "someipInterfaces", fileName));
+        }
+      });
+    }
+  } catch (e) {
+    // ignore unreadable directories when running with dropped UID
+  }
+  candidates.push(path.join("/usr/lib/oap-mainapp/src-gen", fileName));
+  return candidates;
+}
+
+function loadConfig(iface, requiredField, preferredPath, catalogAttrs) {
+  const candidates = findPrebuiltPaths(iface, preferredPath);
+  for (let i = 0; i < candidates.length; i++) {
+    const p = candidates[i];
+    try {
+      if (fs.existsSync(p)) {
+        const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (cfg && cfg.fields && cfg.fields[requiredField]) {
+          return { cfg, source: p };
+        }
+      }
+    } catch (e) {
+      // try next candidate
+    }
+  }
+  return generateFromCatalog(iface, catalogAttrs);
+}
+
+function emit(line) {
+  process.stdout.write(line + "\n");
+}
+
+let someipQueue = Promise.resolve();
+function nextTick(fn) {
+  const p = someipQueue.then(
+    () =>
+      new Promise((resolve, reject) => {
+        setImmediate(() => {
+          let r;
+          try {
+            r = Promise.resolve(fn());
+          } catch (e) {
+            r = Promise.reject(e);
+          }
+          r.then(resolve, reject);
+        });
+      })
+  );
+  someipQueue = p.catch(() => {});
+  return p;
+}
+
+function parseCondition(val) {
+  if (!val || typeof val !== "object") return null;
+  const raw = val.statusConditionVehicle !== undefined ? val.statusConditionVehicle : val.value;
+  if (raw === undefined || raw === null) return null;
+  const n = typeof raw === "number" ? raw : CONDITIONS[String(raw)];
+  if (!(n >= 1 && n <= 12)) return null;
+  return { num: n, name: NAMES[n] || String(raw) };
+}
+
+function startPWF(args) {
+  let loaded;
+  try {
+    loaded = loadConfig(VC_IFACE, VC_FIELD, args.config, { VehicleCondition: "rs" });
+  } catch (err) {
+    emit("ERR config: " + (err && err.message ? err.message : String(err)));
+    return Promise.resolve();
+  }
+
+  const cfg = loaded.cfg;
+  const fieldCfg = cfg.fields && cfg.fields[VC_FIELD];
+  const hasGetter = !!(fieldCfg && fieldCfg.getter);
+  const hasEvent = !!(fieldCfg && (fieldCfg.event || fieldCfg.notifier));
+
+  let lastNum = -1;
+  let available = false;
+  let proxy = null;
+
+  function onSample(v) {
+    const c = parseCondition(v);
+    if (!c) return;
+    if (c.num !== lastNum) {
+      lastNum = c.num;
+      emit("PWF " + c.num + " " + c.name);
+    }
+  }
+
+  function fetchOnce() {
+    if (!proxy || !hasGetter) return;
+    try {
+      proxy.getValue(VC_FIELD, 3000).then(onSample).catch(() => {});
+    } catch (e) {
+      // ignore transient getValue errors
+    }
+  }
+
+  return nextTick(() => someip.buildProxy(cfg, "1").then((px) => px.init().then(() => px)))
+    .then((px) => {
+      proxy = px;
+      return nextTick(() => {
+        try {
+          return px.subscribeToAvailability((a) => {
+            const next = !!a;
+            if (next !== available) {
+              available = next;
+              emit("AVAIL " + (next ? "1" : "0"));
+            }
+            if (next) {
+              setImmediate(fetchOnce);
+            }
+          });
+        } catch (e) {
+          return null;
+        }
+      })
+        .then(() => {
+          if (!hasEvent) return null;
+          return nextTick(() => px.subscribe({ name: VC_FIELD, onReceive: onSample }));
+        })
+        .then(() => px);
+    })
+    .then((px) => {
+      emit("READY " + loaded.source + " getter=" + (hasGetter ? "1" : "0"));
+      try {
+        if (px.isAvailable && px.isAvailable()) {
+          if (!available) {
+            available = true;
+            emit("AVAIL 1");
+          }
+          setImmediate(fetchOnce);
+        }
+      } catch (e) {
+        // ignore
+      }
+      if (hasGetter && args.pollMs > 0) {
+        setInterval(() => {
+          if (available) {
+            setImmediate(fetchOnce);
+          }
+        }, args.pollMs);
+      }
+    })
+    .catch((err) => {
+      emit("ERR " + (err && err.message ? err.message : String(err)));
+    });
+}
+
+function startButtons(args) {
+  let loaded;
+  try {
+    loaded = loadConfig(SWPB_IFACE, "statusTelephoneButton", args.swpbConfig, {
+      statusTelephoneButton: "rs",
+      statusPTTButton1: "rs",
+      statusSpecialFunctionButton: "rs",
+      statusSpecialFunctionButton2: "rs",
+      operationSteerWheelFAV: "rs",
+      operationSteerWheelFC: "rs",
+    });
+  } catch (err) {
+    emit("BTN_ERR config: " + (err && err.message ? err.message : String(err)));
+    return Promise.resolve();
+  }
+
+  const cfg = loaded.cfg;
+  let btnAvail = false;
+  let lastTel = "";
+
+  function onTel(v) {
+    if (!v || typeof v !== "object") return;
+    const raw = v.operationPushButtonTelephoneSteeringWheel;
+    if (raw === 1 || raw === "TASTER_TEL_GEDRUECKT") {
+      if (lastTel !== "DOWN") {
+        lastTel = "DOWN";
+        emit("BTN TEL DOWN");
+      }
+    } else if (raw === 0 || raw === "KEINE_AKTION") {
+      if (lastTel === "DOWN") {
+        lastTel = "UP";
+        emit("BTN TEL UP");
+      } else if (!lastTel) {
+        lastTel = "UP";
+      }
+    }
+  }
+
+  function makeDebugWatcher(prefix) {
+    const lastByField = {};
+    return function (field, v) {
+      const s = JSON.stringify(v);
+      if (!(field in lastByField)) {
+        lastByField[field] = s;
+        return;
+      }
+      if (s !== lastByField[field]) {
+        lastByField[field] = s;
+        emit("BTNDBG " + prefix + "." + field + " " + s);
+      }
+    };
+  }
+
+  const dbgWatch = makeDebugWatcher("SWPB");
+
+  return nextTick(() => someip.buildProxy(cfg, "1").then((px) => px.init().then(() => px)))
+    .then((px) => {
+      return nextTick(() => {
+        try {
+          return px.subscribeToAvailability((a) => {
+            const next = !!a;
+            if (next !== btnAvail) {
+              btnAvail = next;
+              emit("BTN_AVAIL " + (next ? "1" : "0"));
+            }
+          });
+        } catch (e) {
+          return null;
+        }
+      })
+        .then(() =>
+          nextTick(() =>
+            px.subscribe({
+              name: "statusTelephoneButton",
+              onReceive: onTel,
+            })
+          )
+        )
+        .then(() => {
+          if (!args.btnDebug) return null;
+          const extra = [
+            "statusPTTButton1",
+            "statusSpecialFunctionButton",
+            "statusSpecialFunctionButton2",
+            "operationSteerWheelFAV",
+            "operationSteerWheelFC",
+          ].filter((f) => cfg.fields && cfg.fields[f]);
+          let p = Promise.resolve();
+          extra.forEach((f) => {
+            p = p.then(() =>
+              nextTick(() =>
+                px.subscribe({
+                  name: f,
+                  onReceive: (v) => dbgWatch(f, v),
+                })
+              ).catch(() => {})
+            );
+          });
+          return p;
+        })
+        .then(() => {
+          emit("BTN_READY " + loaded.source);
+          try {
+            if (px.isAvailable && px.isAvailable() && !btnAvail) {
+              btnAvail = true;
+              emit("BTN_AVAIL 1");
+            }
+          } catch (e) {
+            // ignore
+          }
+        });
+    })
+    .then(() => {
+      if (!args.btnDebug) return null;
+      let fccuLoaded;
+      try {
+        fccuLoaded = loadConfig(FCCU_IFACE, "statusPushButtonsState", args.fccuConfig, {
+          statusPushButtonsState: "rs",
+        });
+      } catch (e) {
+        return null;
+      }
+      const fccuDbg = makeDebugWatcher("FrontCCU");
+      return nextTick(() => someip.buildProxy(fccuLoaded.cfg, "1").then((px) => px.init().then(() => px)))
+        .then((px) =>
+          nextTick(() =>
+            px.subscribe({
+              name: "statusPushButtonsState",
+              onReceive: (v) => fccuDbg("statusPushButtonsState", v),
+            })
+          )
+        )
+        .catch((err) => {
+          emit("BTN_ERR fccu: " + (err && err.message ? err.message : String(err)));
+        });
+    })
+    .catch((err) => {
+      emit("BTN_ERR " + (err && err.message ? err.message : String(err)));
+    });
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  let p = Promise.resolve();
+  if (args.pwf) {
+    p = p.then(() => startPWF(args));
+  }
+  if (args.btn) {
+    p = p.then(() => startButtons(args));
+  }
+  // Keep event loop alive cleanly until parent stops us via SIGKILL.
+  setInterval(() => {}, 60000);
+}
+
+main();

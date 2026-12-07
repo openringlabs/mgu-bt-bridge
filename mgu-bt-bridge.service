@@ -1,0 +1,16 @@
+[Unit]
+Description=BMW MGU USB Bluetooth Bridge (Wireless Android Auto + HFP Call Audio)
+RequiresMountsFor=/var/opt
+After=local-fs.target aapd.service
+
+[Service]
+Slice=standard.slice
+# Replace -name, -ssid, -psk, and -bssid with your own MGU Wi-Fi Direct values
+ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge -v -name "BMW MGU" -ssid "DIRECT-BMW-MGU" -psk "CHANGE_ME" -bssid "00:00:00:00:00:00"
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

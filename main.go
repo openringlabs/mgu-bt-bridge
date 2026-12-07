@@ -1,0 +1,176 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultCOD = 0x6C0420 // Car Audio / Hands-Free Telephony
+)
+
+func main() {
+	vid := flag.String("vid", "0a12", "USB vendor ID (hex)")
+	pid := flag.String("pid", "0001", "USB product ID (hex)")
+	btName := flag.String("name", "BMW MGU", "Bluetooth Classic device name")
+	aapdIP := flag.String("ip", "172.16.222.97", "MGU aapd IP address")
+	aapdPort := flag.Uint("port", 7612, "MGU aapd TCP port")
+	wifiSSID := flag.String("ssid", "DIRECT-BMW-MGU", "MGU Wi-Fi Direct SSID")
+	wifiPSK := flag.String("psk", "", "MGU Wi-Fi Direct passphrase")
+	wifiBSSID := flag.String("bssid", "", "MGU Wi-Fi Direct BSSID (p2p-wlan0-0 MAC)")
+	keysPath := flag.String("keys", "/var/opt/mgu-bt-bridge/link_keys.json", "Path to persist Bluetooth link keys")
+	autoConnect := flag.Bool("autoconnect", true, "Automatically page and connect HFP to paired phones")
+	autoInterval := flag.Duration("autoconnect-interval", 5*time.Second, "Interval between auto-connect page attempts")
+	autoWindow := flag.Duration("autoconnect-window", 2*time.Minute, "Duration after startup to actively page paired phones (0 = unlimited)")
+	scoAudio := flag.Bool("sco-audio", true, "Bridge HFP SCO voice calls to MGU AudioManager/SmartX")
+	amSource := flag.Uint("am-source", 291, "AudioManager sourceID for call playback (291=eSimCallSource, 274=AndroidAutoVoice)")
+	amSink := flag.Uint("am-sink", 1024, "AudioManager sinkID for call playback (1024=MediaSink_Front)")
+	amCapSource := flag.Uint("am-cap-source", 129, "AudioManager sourceID for call mic routing (129=Microphones, 0=skip)")
+	amCapSink := flag.Uint("am-cap-sink", 398, "AudioManager sinkID for call mic routing (398=eSimCallSink, 0=skip)")
+	amPlayDev := flag.String("am-play-dev", "smartx:eSimCallSource_CF_24_MONO", "SmartX ALSA playback device")
+	amCapDev := flag.String("am-cap-dev", "smartx:eSimCallSink_CF_24_MONO", "SmartX ALSA capture device")
+	hfpVGS := flag.Int("hfp-vgs", 15, "Initial HFP speaker gain 0..15 sent via AT+VGS after SLC (-1=disabled)")
+	scriptDir := flag.String("script-dir", "/var/opt/mgu-bt-bridge", "Directory for extracted helper scripts")
+	pythonBin := flag.String("python", "/var/opt/mgu-python/versions/1.0.3/bin/python3", "Python3 binary path")
+	nodeBin := flag.String("node", "/usr/bin/node", "Node.js binary path")
+	pwfWatch := flag.Bool("pwf-watch", true, "Monitor BMW VehicleCondition (PWF) and disable BT when parked")
+	pwfMaxPark := flag.Int("pwf-max-park", 3, "Max VehicleCondition state treated as parked/off (2=PARKEN_BN_IO, 3=STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG)")
+	pwfDebounce := flag.Duration("pwf-debounce", 2*time.Second, "Delay after entering parked state before disconnecting BT")
+	pwfPoll := flag.Duration("pwf-poll", 3*time.Second, "Fallback VehicleCondition poll interval if getter is present")
+	pwfUID := flag.Uint("pwf-uid", 5000, "UID/GID for SOME/IP watcher (5000=HMI allows PWF+Buttons, 12201=oap-mainapp PWF-only)")
+	pwfConfig := flag.String("pwf-config", "", "Optional explicit path to de_bmw_infrastructure_VehicleCondition.json")
+	btnWatch := flag.Bool("btn-watch", true, "Monitor BMW steering-wheel Phone button over SOME/IP to answer/hangup HFP calls")
+	verbose := flag.Bool("v", false, "Verbose protocol logging")
+	flag.Parse()
+
+	usb, err := OpenUSBTransport(*vid, *pid)
+	if err != nil {
+		log.Fatalf("ERR OpenUSBTransport: %v", err)
+	}
+	defer usb.Close()
+	log.Printf("[USB] Opened %s (%s:%s)", usb.devPath, *vid, *pid)
+
+	hci := NewHCIManager(usb, *keysPath, *verbose)
+	l2cap := NewL2CAPManager(hci, *verbose)
+	sdp := NewSDPServer(l2cap, *verbose)
+	rfcomm := NewRFCOMMManager(l2cap, *verbose)
+	hfp := NewHFPHandler(*verbose, *hfpVGS)
+	aa := NewAAHandler(AAConfig{
+		IP:    *aapdIP,
+		Port:  uint32(*aapdPort),
+		SSID:  *wifiSSID,
+		PSK:   *wifiPSK,
+		BSSID: *wifiBSSID,
+	}, *verbose)
+
+	l2cap.RegisterPSM(l2capPSMSDP, sdp)
+	l2cap.RegisterPSM(l2capPSMRFCOMM, rfcomm)
+	rfcomm.RegisterChannel(1, aa)
+	rfcomm.RegisterChannel(2, hfp)
+
+	audio := NewAudioBridge(AudioConfig{
+		Enabled:     *scoAudio,
+		SourceID:    uint16(*amSource),
+		SinkID:      uint16(*amSink),
+		CapSourceID: uint16(*amCapSource),
+		CapSinkID:   uint16(*amCapSink),
+		PlayDev:     *amPlayDev,
+		CapDev:      *amCapDev,
+		ScriptDir:   *scriptDir,
+		PythonBin:   *pythonBin,
+		NodeBin:     *nodeBin,
+	}, usb)
+
+	hci.OnL2CAPPDU = l2cap.HandlePDU
+	hci.OnACLDisconnected = func(handle uint16, reason byte) {
+		audio.StopCall()
+		l2cap.HandleDisconnect(handle)
+	}
+	hci.OnSCOConnected = func(handle uint16, txPktLen uint16, rxPktLen uint16) {
+		go audio.StartCall(handle, txPktLen)
+	}
+	hci.OnSCODisconnected = func(handle uint16, reason byte) {
+		audio.StopCall()
+	}
+	hci.OnACLAuthenticated = func(handle uint16, addr [6]byte) {
+		log.Printf("[AUTO] Authenticated with %s -> querying HFP AG SDP...", formatBDAddr(addr))
+		agCh, err := sdp.QueryHFPAGChannel(handle)
+		if err != nil {
+			log.Printf("[AUTO] SDP HFP AG query failed: %v", err)
+			return
+		}
+		log.Printf("[AUTO] Found phone HFP AG on RFCOMM channel %d -> connecting HFP...", agCh)
+		if err := rfcomm.ConnectChannel(handle, agCh, hfp); err != nil {
+			log.Printf("[AUTO] HFP RFCOMM connect failed: %v", err)
+		}
+	}
+
+	stopCh := make(chan struct{})
+	usbErrCh := make(chan error, 2)
+	onUSBErr := func(err error) {
+		select {
+		case usbErrCh <- err:
+		default:
+		}
+	}
+	go usb.ReadEvents(stopCh, hci.HandleEvent, onUSBErr)
+	go usb.ReadACL(stopCh, hci.HandleACL, onUSBErr)
+
+	if err := hci.Init(*btName, defaultCOD); err != nil {
+		close(stopCh)
+		log.Fatalf("ERR HCI Init: %v", err)
+	}
+
+	if *autoConnect {
+		go hci.AutoConnectLoop(stopCh, *autoInterval, *autoWindow)
+	}
+	if *pwfWatch || *btnWatch {
+		go StartPWFWatcher(stopCh, PWFConfig{
+			Enabled:      *pwfWatch,
+			MaxParkState: *pwfMaxPark,
+			Debounce:     *pwfDebounce,
+			PollInterval: *pwfPoll,
+			BtnEnabled:   *btnWatch,
+			BtnDebug:     *verbose,
+			UID:          uint32(*pwfUID),
+			GID:          uint32(*pwfUID),
+			ConfigPath:   *pwfConfig,
+			ScriptDir:    *scriptDir,
+			NodeBin:      *nodeBin,
+			OnPhoneButton: func(btn, state string) {
+				if btn == "TEL" && state == "DOWN" {
+					action := hfp.HandlePhoneButton(hci.HasActiveSCO())
+					log.Printf("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+				}
+			},
+		}, hci, *verbose)
+	}
+
+	log.Printf("=================================================================")
+	log.Printf(" mgu-bt-bridge READY (CSR8510 via usbfs)")
+	log.Printf(" BT Name: %q | COD: 0x%06X | PIN: 0000", *btName, defaultCOD)
+	log.Printf(" Target aapd: %s:%d | Wi-Fi: %s (%s)", *aapdIP, *aapdPort, *wifiSSID, *wifiBSSID)
+	log.Printf("=================================================================")
+	if *wifiPSK == "" || *wifiBSSID == "" || *wifiBSSID == "00:00:00:00:00:00" {
+		log.Printf("[AA] WARN -psk and/or -bssid not set; configure your MGU Wi-Fi Direct credentials via CLI flags")
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case <-sigCh:
+		log.Printf("Shutting down mgu-bt-bridge...")
+		audio.StopCall()
+		close(stopCh)
+	case err := <-usbErrCh:
+		log.Printf("USB transport disconnected (%v), exiting for service restart...", err)
+		audio.StopCall()
+		close(stopCh)
+		usb.Close()
+		os.Exit(1)
+	}
+}
