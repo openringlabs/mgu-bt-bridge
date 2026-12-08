@@ -1,9 +1,28 @@
 # `mgu-bt-bridge`
 
-Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units with failed internal Broadcom Bluetooth (`wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`)** or **Realtek RTL8761B / RTL8761BU (`2357:0604`, `0bda:8771`, etc.)** USB Bluetooth dongle.
+Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units (`G20`, `G30`, `G05`, `G06`, `G07`, `G11`, `G12`, `F90`, etc.) with failed internal Broadcom Bluetooth (`BCM89359` / `wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`, e.g. TP-Link UB400)** or **Realtek RTL8761B / RTL8761BU (`2357:0604` TP-Link UB500/UB5A, `0bda:8771`)** USB Bluetooth dongle — with **zero out-of-tree kernel modules (`btusb.ko`)**.
 
 > [!CAUTION]
 > **Hardware / Risk Disclaimer:** MGU head units enforce kernel module signing (`CONFIG_MODULE_SIG_FORCE=y`) and run a strict lifecycle watchdog (`nodestatemanager`). This project runs completely in userspace without kernel modules and without modifying `wicome` or `pss_iuk.cfg`. However, wireless AA also requires bypassing `aapd`'s `Idle` projection gate on your MGU, and modifying system partitions (`mount -o remount,rw /`) carries inherent risk. Never run `systemctl stop/restart aapd` or `wicome` at runtime on an active unit (it triggers a watchdog reboot).
+
+---
+
+## When You Need This (Symptoms & Compatibility)
+* **Car:** BMW iDrive 7 **MGU** (`x86_64` Apollo Lake Linux, kernel `4.14.x`) where internal Broadcom `BCM89359` Bluetooth failed ("Bluetooth version no longer compatible" / pairing fails / `/dev/ttyS1` unresponsive) while Wi-Fi (`brcmfmac`), `aapd`, and FM/media audio still work.
+* **Why `btusb.ko` / BlueZ fail:** Stock MGU omits BlueZ/kernel BT drivers, and `insmod btusb.ko` fails with `Required key not available` (`CONFIG_MODULE_SIG_FORCE=y`). `mgu-bt-bridge` talks directly to `/dev/bus/usb` (`usbfs`) in Go.
+* **No MMI box required:** Keeps OEM 12.3" display, iDrive controller, touchscreen, steering-wheel answer/hangup, and car microphone/speaker routing intact.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Phone["Android Phone"] <-->|"ACL / HFP / eSCO RF"| Dongle["USB BT Dongle (CSR8510 or RTL8761BU)"]
+    Dongle <-->|"usbfs (/dev/bus/usb)"| Bridge["mgu-bt-bridge in Go (HCI / L2CAP / SDP / RFCOMM)"]
+    Bridge -->|"WifiStartRequest + WifiInfoResponse"| Phone
+    Phone <-->|"Wi-Fi Direct (5 GHz) TCP :7612"| AAPD["aapd / Cinemo Projection"]
+    Bridge <-->|"ISO SCO Audio <-> 24 kHz PCM"| SmartX["SmartX ALSA + AudioManager (291 -> 1024)"]
+    SOMEIP["BMW SOME/IP (uid=5000): VehicleCondition & SteeringWheelPushButton"] -->|"Park / Answer / Hangup"| Bridge
+```
 
 ---
 
@@ -103,10 +122,16 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 ## Roadmap & Rollback
 
 See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
-- Live MGU verification of **TP-Link UB500 / RTL8761BU (`2357:0604`)**, downlink call playback diagnostics, and `16 kHz` wideband `mSBC` (`HD Voice`) support
+- Downlink call playback clock/buffer diagnostics & `16 kHz` wideband `mSBC` (`HD Voice`) support
 - 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
 
 **Uninstall on MGU:**
 ```sh
 mount -o remount,rw / && systemctl disable --now mgu-bt-bridge && rm -f /etc/systemd/system/mgu-bt-bridge.service && systemctl daemon-reload && mount -o remount,ro /
 ```
+
+---
+
+## Related Projects & License
+* **[openringlabs/picow-aa-trigger](https://github.com/openringlabs/picow-aa-trigger)** — Lightweight Raspberry Pi Pico W (`RP2040`) Bluetooth Wireless Android Auto trigger firmware (no USB host / call audio routing needed; works with DIY Linux/Raspberry Pi head units or any Wi-Fi Android Auto receiver).
+* **License:** [MIT](LICENSE)
