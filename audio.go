@@ -31,6 +31,8 @@ type AudioConfig struct {
 	CapSinkID   uint16 // e.g. 398 (eSimCallSink)
 	PlayDev     string // e.g. smartx:eSimCallSource_CF_24_MONO
 	CapDev      string // e.g. smartx:eSimCallSink_CF_24_MONO
+	SCOAlt      uint8  // 0 = auto, or explicit Interface 1 ISO altsetting
+	SCOTXLen    uint16 // 0 = negotiated txPktLen, or explicit SCO payload bytes
 	ScriptDir   string // e.g. /var/opt/mgu-bt-bridge
 	PythonBin   string // e.g. /var/opt/mgu-python/versions/1.0.3/bin/python3
 	NodeBin     string // e.g. /usr/bin/node
@@ -62,6 +64,7 @@ type AudioBridge struct {
 	alsaWr      uint64
 	alsaRd      uint64
 	txPkts      uint64
+	micPeak     int32
 }
 
 func NewAudioBridge(cfg AudioConfig, usb *USBTransport) *AudioBridge {
@@ -147,7 +150,9 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 		return
 	}
 
-	if txPktLen == 0 || txPktLen > 120 {
+	if b.cfg.SCOTXLen > 0 {
+		txPktLen = b.cfg.SCOTXLen
+	} else if txPktLen == 0 || txPktLen > 120 {
 		txPktLen = 48
 	}
 
@@ -204,9 +209,10 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 	b.alsaWr = 0
 	b.alsaRd = 0
 	b.txPkts = 0
+	b.micPeak = 0
 	b.mu.Unlock()
 
-	scoSess, err := b.usb.StartSCO(b.onSCOISOData)
+	scoSess, err := b.usb.StartSCOForConfig(int(txPktLen), b.cfg.SCOAlt, b.onSCOISOData)
 	if err != nil {
 		log.Printf("[AUDIO] ERR StartSCO: %v", err)
 		b.StopCall()
@@ -220,6 +226,12 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 		return
 	}
 	b.scoSess = scoSess
+	if b.cfg.SCOTXLen == 0 && b.usb != nil && len(b.usb.scoAltSizes) > 0 {
+		if rec := scoSess.RecommendedTXLen(); rec > 0 && rec <= 120 {
+			txPktLen = uint16(rec)
+			b.txPktLen = txPktLen
+		}
+	}
 	b.mu.Unlock()
 
 	// 3. Start Python ALSA SmartX bridge (runs as root for /dev/shm/smartx_*)
@@ -294,8 +306,10 @@ func (b *AudioBridge) statsLoop(stopCh <-chan struct{}, sco *SCOSession) {
 			return
 		case <-t.C:
 			b.mu.Lock()
-			log.Printf("[AUDIO-STATS] rxURBs=%d isoZero=%d isoErr=%d rxBytes=%d rxPkts=%d bad=%d resync=%d alsaWr=%d downDrop=%d alsaRd=%d txPkts=%d txDrop=%d",
-				sco.rxURBs, sco.rxISOZero, sco.rxISOErrs, b.rxBytes, b.rxPkts, b.rxBad, b.rxResyncs, b.alsaWr, b.downDrops, b.alsaRd, b.txPkts, sco.txDrops)
+			peak := b.micPeak
+			b.micPeak = 0
+			log.Printf("[AUDIO-STATS] rxURBs=%d isoZero=%d isoErr=%d rxBytes=%d rxPkts=%d bad=%d resync=%d alsaWr=%d downDrop=%d alsaRd=%d micPeak=%d txPkts=%d txURBs=%d txErr=%d txDrop=%d",
+				sco.rxURBs, sco.rxISOZero, sco.rxISOErrs, b.rxBytes, b.rxPkts, b.rxBad, b.rxResyncs, b.alsaWr, b.downDrops, b.alsaRd, peak, b.txPkts, sco.txURBs, sco.txISOErrs, sco.txDrops)
 			b.mu.Unlock()
 		}
 	}
@@ -407,8 +421,21 @@ func (b *AudioBridge) uplinkLoop(micOut io.ReadCloser, stopCh <-chan struct{}, s
 		if n <= 0 {
 			continue
 		}
+		var chunkPeak int32
+		for i := 0; i+1 < n; i += 2 {
+			v := int32(int16(binary.LittleEndian.Uint16(buf[i : i+2])))
+			if v < 0 {
+				v = -v
+			}
+			if v > chunkPeak {
+				chunkPeak = v
+			}
+		}
 		b.mu.Lock()
 		b.alsaRd += uint64(n)
+		if chunkPeak > b.micPeak {
+			b.micPeak = chunkPeak
+		}
 		b.mu.Unlock()
 		rem = append(rem, buf[:n]...)
 		for len(rem) >= 6 {

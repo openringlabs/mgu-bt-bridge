@@ -14,8 +14,10 @@ const (
 )
 
 func main() {
-	vid := flag.String("vid", "0a12", "USB vendor ID (hex)")
-	pid := flag.String("pid", "0001", "USB product ID (hex)")
+	vid := flag.String("vid", "auto", "USB vendor ID hex, or 'auto' to detect CSR8510 / Realtek RTL8761B(U)")
+	pid := flag.String("pid", "auto", "USB product ID hex, or 'auto'")
+	rtlFW := flag.String("rtl-fw", "", "Path to Realtek RTL8761B/BU epatch firmware (.bin/.dat); auto-searched if empty")
+	rtlCfg := flag.String("rtl-cfg", "", "Optional path to Realtek RTL8761B/BU config TLV (.bin); auto-searched if empty")
 	btName := flag.String("name", "BMW MGU", "Bluetooth Classic device name")
 	aapdIP := flag.String("ip", "172.16.222.97", "MGU aapd IP address")
 	aapdPort := flag.Uint("port", 7612, "MGU aapd TCP port")
@@ -33,6 +35,8 @@ func main() {
 	amCapSink := flag.Uint("am-cap-sink", 398, "AudioManager sinkID for call mic routing (398=eSimCallSink, 0=skip)")
 	amPlayDev := flag.String("am-play-dev", "smartx:eSimCallSource_CF_24_MONO", "SmartX ALSA playback device")
 	amCapDev := flag.String("am-cap-dev", "smartx:eSimCallSink_CF_24_MONO", "SmartX ALSA capture device")
+	scoAlt := flag.Uint("sco-alt", 0, "USB Interface 1 ISO altsetting (0=auto, 2=17B, 3=25B, 4=33B, 5=49B)")
+	scoTXLen := flag.Uint("sco-tx-len", 0, "Override outgoing SCO packet payload bytes (0=controller tx_len)")
 	hfpVGS := flag.Int("hfp-vgs", 15, "Initial HFP speaker gain 0..15 sent via AT+VGS after SLC (-1=disabled)")
 	scriptDir := flag.String("script-dir", "/var/opt/mgu-bt-bridge", "Directory for extracted helper scripts")
 	pythonBin := flag.String("python", "/var/opt/mgu-python/versions/1.0.3/bin/python3", "Python3 binary path")
@@ -52,7 +56,7 @@ func main() {
 		log.Fatalf("ERR OpenUSBTransport: %v", err)
 	}
 	defer usb.Close()
-	log.Printf("[USB] Opened %s (%s:%s)", usb.devPath, *vid, *pid)
+	log.Printf("[USB] Opened %s (%s:%s)", usb.devPath, usb.vid, usb.pid)
 
 	hci := NewHCIManager(usb, *keysPath, *verbose)
 	l2cap := NewL2CAPManager(hci, *verbose)
@@ -80,6 +84,8 @@ func main() {
 		CapSinkID:   uint16(*amCapSink),
 		PlayDev:     *amPlayDev,
 		CapDev:      *amCapDev,
+		SCOAlt:      uint8(*scoAlt),
+		SCOTXLen:    uint16(*scoTXLen),
 		ScriptDir:   *scriptDir,
 		PythonBin:   *pythonBin,
 		NodeBin:     *nodeBin,
@@ -120,6 +126,10 @@ func main() {
 	go usb.ReadEvents(stopCh, hci.HandleEvent, onUSBErr)
 	go usb.ReadACL(stopCh, hci.HandleACL, onUSBErr)
 
+	if err := EnsureRealtekFirmware(hci, *rtlFW, *rtlCfg); err != nil {
+		close(stopCh)
+		log.Fatalf("ERR Realtek firmware init: %v", err)
+	}
 	if err := hci.Init(*btName, defaultCOD); err != nil {
 		close(stopCh)
 		log.Fatalf("ERR HCI Init: %v", err)
@@ -151,7 +161,7 @@ func main() {
 	}
 
 	log.Printf("=================================================================")
-	log.Printf(" mgu-bt-bridge READY (CSR8510 via usbfs)")
+	log.Printf(" mgu-bt-bridge READY (%s:%s via usbfs)", usb.vid, usb.pid)
 	log.Printf(" BT Name: %q | COD: 0x%06X | PIN: 0000", *btName, defaultCOD)
 	log.Printf(" Target aapd: %s:%d | Wi-Fi: %s (%s)", *aapdIP, *aapdPort, *wifiSSID, *wifiBSSID)
 	log.Printf("=================================================================")

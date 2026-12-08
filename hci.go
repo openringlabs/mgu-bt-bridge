@@ -328,7 +328,7 @@ func (m *HCIManager) cmdSync(opcode uint16, params []byte) ([]byte, error) {
 }
 
 func (m *HCIManager) Init(deviceName string, cod uint32) error {
-	log.Printf("[HCI] Resetting CSR8510 controller...")
+	log.Printf("[HCI] Resetting Bluetooth controller...")
 	if resp, err := m.cmdSync(hciReset, nil); err != nil {
 		return fmt.Errorf("HCI_Reset: %w", err)
 	} else if len(resp) > 0 && resp[0] != 0 {

@@ -85,35 +85,162 @@ func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) (int, error) {
 	return int(r), nil
 }
 
-func findUSBDevice(vid, pid string) (int, int, error) {
+type usbAdapterCandidate struct {
+	vid  string
+	pid  string
+	name string
+}
+
+var knownBTAdapters = []usbAdapterCandidate{
+	{vid: "0a12", pid: "0001", name: "CSR8510 A10"},
+	{vid: "2357", pid: "0604", name: "TP-Link UB500 / RTL8761BU"},
+	{vid: "0bda", pid: "8771", name: "Realtek RTL8761B"},
+	{vid: "0bda", pid: "a725", name: "Realtek RTL8761BU"},
+	{vid: "0bda", pid: "877b", name: "Realtek RTL8761BU"},
+	{vid: "0bda", pid: "877c", name: "Realtek RTL8761BU"},
+	{vid: "0bda", pid: "b00c", name: "Realtek RTL8761B"},
+	{vid: "0b05", pid: "190e", name: "ASUS USB-BT500 / RTL8761BU"},
+	{vid: "7392", pid: "c611", name: "Edimax BT-8500 / RTL8761BU"},
+	{vid: "2c0a", pid: "8761", name: "Realtek RTL8761B"},
+}
+
+type usbDeviceMatch struct {
+	vid        string
+	pid        string
+	bus        int
+	dev        int
+	sysfsDir   string
+	scoAltSizes map[uint8]uint16
+}
+
+// parseSCOAltSizes parses concatenated USB descriptors from sysfs
+// (/sys/bus/usb/devices/<dev>/descriptors) and returns bAlternateSetting ->
+// wMaxPacketSize for Interface 1 isochronous endpoints (0x03/0x83).
+func parseSCOAltSizes(raw []byte) map[uint8]uint16 {
+	alts := make(map[uint8]uint16)
+	pos := 0
+	inIface1 := false
+	var curAlt uint8
+	for pos+2 <= len(raw) {
+		bLen := int(raw[pos])
+		if bLen < 2 || pos+bLen > len(raw) {
+			break
+		}
+		bType := raw[pos+1]
+		switch bType {
+		case 0x04: // Interface Descriptor
+			if bLen >= 9 {
+				ifaceNum := raw[pos+2]
+				inIface1 = ifaceNum == 1
+				curAlt = raw[pos+3]
+			}
+		case 0x05: // Endpoint Descriptor
+			if inIface1 && bLen >= 7 {
+				epAddr := raw[pos+2]
+				epType := raw[pos+3] & 0x03
+				if epType == 0x01 && (epAddr == 0x03 || epAddr == 0x83) {
+					mps := uint16(raw[pos+4]) | (uint16(raw[pos+5]) << 8)
+					mps &= 0x07ff
+					if mps > alts[curAlt] {
+						alts[curAlt] = mps
+					}
+				}
+			}
+		}
+		pos += bLen
+	}
+	return alts
+}
+
+func readUSBTrimmed(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(b)))
+}
+
+func findUSBDevice(vid, pid string) (usbDeviceMatch, error) {
 	entries, err := os.ReadDir("/sys/bus/usb/devices")
 	if err != nil {
-		return 0, 0, err
+		return usbDeviceMatch{}, err
 	}
 	vid = strings.ToLower(strings.TrimSpace(vid))
 	pid = strings.ToLower(strings.TrimSpace(pid))
+	autoDetect := (vid == "" || vid == "auto") && (pid == "" || pid == "auto")
+
+	type scannedDev struct {
+		vid      string
+		pid      string
+		bus      int
+		dev      int
+		sysfsDir string
+		bClass   string
+		bSub     string
+		bProto   string
+	}
+	var devs []scannedDev
 	for _, e := range entries {
 		base := filepath.Join("/sys/bus/usb/devices", e.Name())
-		v, err1 := os.ReadFile(filepath.Join(base, "idVendor"))
-		p, err2 := os.ReadFile(filepath.Join(base, "idProduct"))
-		if err1 != nil || err2 != nil {
+		v := readUSBTrimmed(filepath.Join(base, "idVendor"))
+		p := readUSBTrimmed(filepath.Join(base, "idProduct"))
+		if v == "" || p == "" {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(string(v))) == vid &&
-			strings.ToLower(strings.TrimSpace(string(p))) == pid {
-			bRaw, errB := os.ReadFile(filepath.Join(base, "busnum"))
-			dRaw, errD := os.ReadFile(filepath.Join(base, "devnum"))
-			if errB != nil || errD != nil {
-				continue
+		bRaw := readUSBTrimmed(filepath.Join(base, "busnum"))
+		dRaw := readUSBTrimmed(filepath.Join(base, "devnum"))
+		bus, _ := strconv.Atoi(bRaw)
+		dev, _ := strconv.Atoi(dRaw)
+		if bus <= 0 || dev <= 0 {
+			continue
+		}
+		devs = append(devs, scannedDev{
+			vid:      v,
+			pid:      p,
+			bus:      bus,
+			dev:      dev,
+			sysfsDir: base,
+			bClass:   readUSBTrimmed(filepath.Join(base, "bDeviceClass")),
+			bSub:     readUSBTrimmed(filepath.Join(base, "bDeviceSubClass")),
+			bProto:   readUSBTrimmed(filepath.Join(base, "bDeviceProtocol")),
+		})
+	}
+
+	buildMatch := func(d scannedDev) usbDeviceMatch {
+		rawDesc, _ := os.ReadFile(filepath.Join(d.sysfsDir, "descriptors"))
+		return usbDeviceMatch{
+			vid:         d.vid,
+			pid:         d.pid,
+			bus:         d.bus,
+			dev:         d.dev,
+			sysfsDir:    d.sysfsDir,
+			scoAltSizes: parseSCOAltSizes(rawDesc),
+		}
+	}
+
+	if !autoDetect {
+		for _, d := range devs {
+			if (vid == "" || vid == "auto" || d.vid == vid) &&
+				(pid == "" || pid == "auto" || d.pid == pid) {
+				return buildMatch(d), nil
 			}
-			bus, _ := strconv.Atoi(strings.TrimSpace(string(bRaw)))
-			dev, _ := strconv.Atoi(strings.TrimSpace(string(dRaw)))
-			if bus > 0 && dev > 0 {
-				return bus, dev, nil
+		}
+		return usbDeviceMatch{}, fmt.Errorf("USB device %s:%s not found in /sys/bus/usb/devices", vid, pid)
+	}
+
+	for _, known := range knownBTAdapters {
+		for _, d := range devs {
+			if d.vid == known.vid && d.pid == known.pid {
+				return buildMatch(d), nil
 			}
 		}
 	}
-	return 0, 0, fmt.Errorf("USB device %s:%s not found in /sys/bus/usb/devices", vid, pid)
+	for _, d := range devs {
+		if d.bClass == "e0" && d.bSub == "01" && d.bProto == "01" {
+			return buildMatch(d), nil
+		}
+	}
+	return usbDeviceMatch{}, fmt.Errorf("no supported USB Bluetooth adapter found in /sys/bus/usb/devices")
 }
 
 func isTimeoutErr(err error) bool {
@@ -121,18 +248,21 @@ func isTimeoutErr(err error) bool {
 }
 
 type USBTransport struct {
-	file    *os.File
-	devPath string
-	cmdMu   sync.Mutex
-	aclMu   sync.Mutex
+	file        *os.File
+	devPath     string
+	vid         string
+	pid         string
+	scoAltSizes map[uint8]uint16
+	cmdMu       sync.Mutex
+	aclMu       sync.Mutex
 }
 
 func OpenUSBTransport(vid, pid string) (*USBTransport, error) {
-	bus, dev, err := findUSBDevice(vid, pid)
+	m, err := findUSBDevice(vid, pid)
 	if err != nil {
 		return nil, err
 	}
-	devPath := fmt.Sprintf("/dev/bus/usb/%03d/%03d", bus, dev)
+	devPath := fmt.Sprintf("/dev/bus/usb/%03d/%03d", m.bus, m.dev)
 	f, err := os.OpenFile(devPath, os.O_RDWR, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", devPath, err)
@@ -142,7 +272,20 @@ func OpenUSBTransport(vid, pid string) (*USBTransport, error) {
 		f.Close()
 		return nil, fmt.Errorf("claim interface 0 on %s: %w", devPath, err)
 	}
-	return &USBTransport{file: f, devPath: devPath}, nil
+	if len(m.scoAltSizes) > 0 {
+		if mps, ok := m.scoAltSizes[2]; ok {
+			log.Printf("[USB] Interface 1 SCO alt=2 wMaxPacketSize=%d", mps)
+		} else {
+			log.Printf("[USB] Warning: Interface 1 alt=2 not advertised in descriptors (alts=%v)", m.scoAltSizes)
+		}
+	}
+	return &USBTransport{
+		file:        f,
+		devPath:     devPath,
+		vid:         m.vid,
+		pid:         m.pid,
+		scoAltSizes: m.scoAltSizes,
+	}, nil
 }
 
 func (u *USBTransport) Close() {
@@ -282,33 +425,70 @@ type scoURBSlot struct {
 }
 
 type SCOSession struct {
-	fd       uintptr
-	mmapMem  []byte
-	inSlots  []*scoURBSlot
-	outSlots []*scoURBSlot
-	freeOut  chan *scoURBSlot
-	stopCh   chan struct{}
-	doneCh    chan struct{}
-	onData    func([]byte)
-	closeMu   sync.Mutex
-	closed    bool
-	rxURBs    uint64
-	rxISOZero uint64
-	rxISOErrs uint64
-	txDrops   uint64
-	loggedRX  bool
+	fd          uintptr
+	alt         uint8
+	pktSize     int
+	mmapMem     []byte
+	inSlots     []*scoURBSlot
+	outSlots    []*scoURBSlot
+	freeOut     chan *scoURBSlot
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+	onData      func([]byte)
+	closeMu     sync.Mutex
+	closed      bool
+	rxURBs      uint64
+	rxISOZero   uint64
+	rxISOErrs   uint64
+	txURBs      uint64
+	txISOErrs   uint64
+	txDrops     uint64
+	loggedRX    bool
+	loggedTX    bool
+	loggedTXErr bool
+}
+
+func (s *SCOSession) RecommendedTXLen() int {
+	// USB BT CVSD adapters frame each HCI SCO packet across 3 full ISO frames
+	// (3 * wMaxPacketSize - 3 bytes header: 48 on alt=2, 72 on alt=3, etc.).
+	if s.pktSize*3 > 3 {
+		return s.pktSize*3 - 3
+	}
+	return 48
+}
+
+func (u *USBTransport) pickSCOAlt(txPktLen int, forcedAlt uint8) (uint8, int) {
+	if forcedAlt > 0 {
+		if mps, ok := u.scoAltSizes[forcedAlt]; ok && mps > 0 && int(mps) <= 49 {
+			return forcedAlt, int(mps)
+		}
+	}
+	if len(u.scoAltSizes) > 0 && txPktLen > 48 {
+		need := 3 + txPktLen
+		for _, alt := range []uint8{2, 3, 4, 5} {
+			if mps, ok := u.scoAltSizes[alt]; ok && mps > 0 && int(mps) <= 49 && int(mps)*3 >= need {
+				return alt, int(mps)
+			}
+		}
+	}
+	return 2, scoISOPktSize
 }
 
 func (u *USBTransport) StartSCO(onData func([]byte)) (*SCOSession, error) {
+	return u.StartSCOForConfig(48, 0, onData)
+}
+
+func (u *USBTransport) StartSCOForConfig(txPktLen int, forcedAlt uint8, onData func([]byte)) (*SCOSession, error) {
+	alt, pktSize := u.pickSCOAlt(txPktLen, forcedAlt)
 	fd := u.file.Fd()
 	iface := uint32(1)
 	if _, err := ioctl(fd, usbdevfsClaimInterface, unsafe.Pointer(&iface)); err != nil {
 		return nil, fmt.Errorf("claim interface 1 (SCO): %w", err)
 	}
-	setAlt := usbfsSetInterface{iface: 1, altsetting: 2}
+	setAlt := usbfsSetInterface{iface: 1, altsetting: uint32(alt)}
 	if _, err := ioctl(fd, usbdevfsSetInterface, unsafe.Pointer(&setAlt)); err != nil {
 		_, _ = ioctl(fd, usbdevfsReleaseInterface, unsafe.Pointer(&iface))
-		return nil, fmt.Errorf("set interface 1 altsetting 2: %w", err)
+		return nil, fmt.Errorf("set interface 1 altsetting %d: %w", alt, err)
 	}
 
 	const numIn = 4
@@ -325,6 +505,8 @@ func (u *USBTransport) StartSCO(onData func([]byte)) (*SCOSession, error) {
 
 	s := &SCOSession{
 		fd:      fd,
+		alt:     alt,
+		pktSize: pktSize,
 		mmapMem: mem,
 		freeOut: make(chan *scoURBSlot, numOut),
 		stopCh:  make(chan struct{}),
@@ -332,10 +514,14 @@ func (u *USBTransport) StartSCO(onData func([]byte)) (*SCOSession, error) {
 		onData:  onData,
 	}
 
+	bufCap := 256
+	if scoISOPackets*pktSize < bufCap {
+		bufCap = scoISOPackets * pktSize
+	}
 	makeSlot := func(idx int) *scoURBSlot {
 		base := idx * stride
 		urb := (*usbfsISOUrb)(unsafe.Pointer(&mem[base]))
-		buf := mem[base+256 : base+256+scoISOPackets*scoISOPktSize]
+		buf := mem[base+256 : base+256+bufCap]
 		return &scoURBSlot{urb: urb, buf: buf}
 	}
 
@@ -355,7 +541,7 @@ func (u *USBTransport) StartSCO(onData func([]byte)) (*SCOSession, error) {
 	}
 
 	go s.reapLoop()
-	log.Printf("[USB-SCO] Interface 1 altsetting=2 active (0x83/0x03 ISO %dB/ms)", scoISOPktSize)
+	log.Printf("[USB-SCO] Interface 1 altsetting=%d active (0x83/0x03 ISO %dB/ms)", alt, pktSize)
 	return s, nil
 }
 
@@ -367,12 +553,12 @@ func (s *SCOSession) initINSlot(sl *scoURBSlot) {
 		endpoint:        0x83,
 		flags:           urbFlagISOASAP,
 		buffer:          unsafe.Pointer(&sl.buf[0]),
-		bufferLength:    inPackets * scoISOPktSize,
+		bufferLength:    int32(inPackets * s.pktSize),
 		numberOfPackets: inPackets,
 		userContext:     unsafe.Pointer(sl),
 	}
 	for i := 0; i < inPackets; i++ {
-		u.isoFrameDesc[i].length = scoISOPktSize
+		u.isoFrameDesc[i].length = uint32(s.pktSize)
 	}
 }
 
@@ -425,7 +611,7 @@ func (s *SCOSession) reapLoop() {
 					s.rxISOZero++
 					continue
 				}
-				off := i * scoISOPktSize
+				off := i * s.pktSize
 				end := off + int(d.actualLength)
 				if end <= len(sl.buf) {
 					if !s.loggedRX {
@@ -446,6 +632,27 @@ func (s *SCOSession) reapLoop() {
 				_, _ = ioctl(s.fd, usbdevfsSubmitURB, unsafe.Pointer(sl.urb))
 			}
 		} else if urb.endpoint == 0x03 {
+			s.txURBs++
+			if urb.status != 0 {
+				s.txISOErrs++
+				if !s.loggedTXErr {
+					s.loggedTXErr = true
+					log.Printf("[USB-SCO] TX URB error status=%d", urb.status)
+				}
+			} else {
+				for i := 0; i < int(urb.numberOfPackets); i++ {
+					d := urb.isoFrameDesc[i]
+					if d.status != 0 {
+						s.txISOErrs++
+						if !s.loggedTXErr {
+							s.loggedTXErr = true
+							log.Printf("[USB-SCO] TX ISO frame[%d] error status=%d len=%d actual=%d",
+								i, d.status, d.length, d.actualLength)
+						}
+						break
+					}
+				}
+			}
 			select {
 			case s.freeOut <- sl:
 			default:
@@ -455,7 +662,7 @@ func (s *SCOSession) reapLoop() {
 }
 
 func (s *SCOSession) WriteSCO(pkt []byte) {
-	if len(pkt) == 0 || len(pkt) > scoISOPackets*scoISOPktSize {
+	if len(pkt) == 0 || len(pkt) > scoISOPackets*s.pktSize || len(pkt) > 256 {
 		return
 	}
 	s.closeMu.Lock()
@@ -474,7 +681,23 @@ func (s *SCOSession) WriteSCO(pkt []byte) {
 	}
 
 	copy(sl.buf, pkt)
-	nPkts := (len(pkt) + scoISOPktSize - 1) / scoISOPktSize
+	nPkts := (len(pkt) + s.pktSize - 1) / s.pktSize
+	if nPkts > scoISOPackets {
+		select {
+		case s.freeOut <- sl:
+		default:
+		}
+		return
+	}
+	if !s.loggedTX {
+		s.loggedTX = true
+		preview := len(pkt)
+		if preview > 18 {
+			preview = 18
+		}
+		log.Printf("[USB-SCO] First TX ISO pkt len=%d nPkts=%d alt=%d mps=%d hex=%x",
+			len(pkt), nPkts, s.alt, s.pktSize, pkt[:preview])
+	}
 	u := sl.urb
 	*u = usbfsISOUrb{
 		urbType:         urbTypeISO,
@@ -487,7 +710,7 @@ func (s *SCOSession) WriteSCO(pkt []byte) {
 	}
 	rem := len(pkt)
 	for i := 0; i < nPkts; i++ {
-		l := scoISOPktSize
+		l := s.pktSize
 		if rem < l {
 			l = rem
 		}
@@ -495,6 +718,11 @@ func (s *SCOSession) WriteSCO(pkt []byte) {
 		rem -= l
 	}
 	if _, err := ioctl(s.fd, usbdevfsSubmitURB, unsafe.Pointer(u)); err != nil {
+		s.txISOErrs++
+		if !s.loggedTXErr {
+			s.loggedTXErr = true
+			log.Printf("[USB-SCO] TX URB submit error: %v", err)
+		}
 		select {
 		case s.freeOut <- sl:
 		default:

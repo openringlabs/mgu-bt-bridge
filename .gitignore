@@ -9,3 +9,5 @@ link_keys.json
 __pycache__/
 *.pyc
 *.env
+rtl8761*.bin
+rtl8761*.dat
