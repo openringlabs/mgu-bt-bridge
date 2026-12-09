@@ -7,11 +7,16 @@ Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x
 
 ---
 
-## When You Need This (Symptoms & Compatibility)
+## When You Need This (Symptoms & Case Background)
 
 In the rare event of a built-in Bluetooth radio failure on certain 2020–2021 BMW iDrive 7 MGU units—which may otherwise require a complete head-unit hardware replacement—`mgu-bt-bridge` provides an economical workaround for running Wireless Android Auto and hands-free telephone call integration using an inexpensive USB Bluetooth dongle.
 
-* **Affected Head Units:** BMW iDrive 7 **MGU** (`x86_64`) where internal Broadcom `BCM89359` Bluetooth fails ("Bluetooth version no longer compatible" / pairing fails / `/dev/ttyS1` unresponsive) while Wi-Fi (`brcmfmac`), `aapd`, and FM/media audio still work.
+**Typical failure progression (observed on a 2021 G30 MGU):**
+* **Progressive dropouts with zero fault codes:** Starts as intermittent Bluetooth disconnections during Android Auto that briefly recover on their own, then stops connecting completely. Neither the iDrive dashboard nor **BimmerLink** / standard diagnostics show Bluetooth fault codes (sometimes presenting only as *"Bluetooth version no longer compatible"* or silent pairing failure).
+* **Antenna swaps & dealer software resets do not fix it:** Replacing the Bluetooth antenna, reseating head-unit connectors, or having a BMW service center perform a full software reset to factory defaults fails to restore Bluetooth—often leading to a recommendation for an expensive full MGU head-unit replacement.
+* **Wi-Fi still works normally:** Because the internal Broadcom combo chip (`BCM89359` / `BCM89342` family) handles both Bluetooth and Wi-Fi on separate host interfaces, **Wi-Fi Direct / Miracast screen mirroring (with audio)** keeps working while the Bluetooth UART (`/dev/ttyS1`) is unresponsive.
+
+* **Affected Head Units:** BMW iDrive 7 **MGU** (`x86_64`, `G20`, `G30`, `G05`, `G06`, `G07`, `G11`, `G12`, `F90`, etc.).
 * **No MMI box required:** Keeps the OEM 12.3" display, iDrive rotary controller, touchscreen, steering-wheel answer/hangup, and car microphone/speaker routing intact.
 
 ## Architecture
