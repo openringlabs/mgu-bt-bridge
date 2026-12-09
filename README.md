@@ -1,16 +1,18 @@
 # `mgu-bt-bridge`
 
-Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units (`G20`, `G30`, `G05`, `G06`, `G07`, `G11`, `G12`, `F90`, etc.) with failed internal Broadcom Bluetooth (`BCM89359` / `wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`, e.g. TP-Link UB400)** or **Realtek RTL8761B / RTL8761BU (`2357:0604` TP-Link UB500/UB5A, `0bda:8771`)** USB Bluetooth dongle — with **zero out-of-tree kernel modules (`btusb.ko`)**.
+Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units (`G20`, `G30`, `G05`, `G06`, `G07`, `G11`, `G12`, `F90`, etc.) with failed internal Bluetooth (`BCM89359` / `wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`, e.g. TP-Link UB400)** or **Realtek RTL8761B / RTL8761BU (`2357:0604` TP-Link UB500/UB5A, `0bda:8771`)** USB Bluetooth dongle.
 
 > [!CAUTION]
-> **Hardware / Risk Disclaimer:** MGU head units enforce kernel module signing (`CONFIG_MODULE_SIG_FORCE=y`) and run a strict lifecycle watchdog (`nodestatemanager`). This project runs completely in userspace without kernel modules and without modifying `wicome` or `pss_iuk.cfg`. However, wireless AA also requires bypassing `aapd`'s `Idle` projection gate on your MGU, and modifying system partitions (`mount -o remount,rw /`) carries inherent risk. Never run `systemctl stop/restart aapd` or `wicome` at runtime on an active unit (it triggers a watchdog reboot).
+> **Hardware / Risk Disclaimer:** This project runs completely in userspace without modifying `wicome` or `pss_iuk.cfg`. However, Wireless Android Auto also requires bypassing `aapd`'s `Idle` projection gate on your MGU, and modifying system partitions (`mount -o remount,rw /`) carries inherent risk. Never run `systemctl stop/restart aapd` or `wicome` at runtime on an active unit (it triggers a `nodestatemanager` watchdog reboot).
 
 ---
 
 ## When You Need This (Symptoms & Compatibility)
-* **Car:** BMW iDrive 7 **MGU** (`x86_64` Apollo Lake Linux, kernel `4.14.x`) where internal Broadcom `BCM89359` Bluetooth failed ("Bluetooth version no longer compatible" / pairing fails / `/dev/ttyS1` unresponsive) while Wi-Fi (`brcmfmac`), `aapd`, and FM/media audio still work.
-* **Why `btusb.ko` / BlueZ fail:** Stock MGU omits BlueZ/kernel BT drivers, and `insmod btusb.ko` fails with `Required key not available` (`CONFIG_MODULE_SIG_FORCE=y`). `mgu-bt-bridge` talks directly to `/dev/bus/usb` (`usbfs`) in Go.
-* **No MMI box required:** Keeps OEM 12.3" display, iDrive controller, touchscreen, steering-wheel answer/hangup, and car microphone/speaker routing intact.
+
+In the rare event of a built-in Bluetooth radio failure on certain 2020–2021 BMW iDrive 7 MGU units—which may otherwise require a complete head-unit hardware replacement—`mgu-bt-bridge` provides an economical workaround for running Wireless Android Auto and hands-free telephone call integration using an inexpensive USB Bluetooth dongle.
+
+* **Affected Head Units:** BMW iDrive 7 **MGU** (`x86_64`) where internal Broadcom `BCM89359` Bluetooth fails ("Bluetooth version no longer compatible" / pairing fails / `/dev/ttyS1` unresponsive) while Wi-Fi (`brcmfmac`), `aapd`, and FM/media audio still work.
+* **No MMI box required:** Keeps the OEM 12.3" display, iDrive rotary controller, touchscreen, steering-wheel answer/hangup, and car microphone/speaker routing intact.
 
 ## Architecture
 
@@ -26,8 +28,8 @@ flowchart LR
 
 ---
 
-## Why This Exists
-On BMW iDrive 7 MGU units, BlueZ and `btusb.ko` are absent and out-of-tree `.ko` drivers cannot be loaded. When the internal Broadcom BCM89359 UART Bluetooth transceiver fails, factory Wireless Android Auto and Bluetooth hands-free calling stop working even though Wi-Fi (`brcmfmac`), `aapd`, `AudioManager`, and `SmartXbar` still run normally.
+## What `mgu-bt-bridge` Implements
+When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding, factory Wireless Android Auto and Bluetooth hands-free calling fail even though Wi-Fi (`brcmfmac`), `aapd`, `AudioManager`, and `SmartXbar` still run normally.
 
 `mgu-bt-bridge` attaches directly to a **CSR8510** or **Realtek RTL8761B/RTL8761BU** USB dongle via `/dev/bus/usb` (`usbfs`) and implements:
 - **HCI / ACL / Link Keys & Firmware Loader** ([hci.go](hci.go), [rtl.go](rtl.go)): Auto-detects CSR8510 or Realtek controllers (`0x005d`), uploads Realtek epatch firmware (`0xfc6d` / `0xfc20`) in userspace when booting in ROM mode, handles legacy PIN `0000` or SSP pairing + persistent link keys (`link_keys.json`), windowed auto-connect paging, and PWF park disconnect.
@@ -129,6 +131,12 @@ See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
 ```sh
 mount -o remount,rw / && systemctl disable --now mgu-bt-bridge && rm -f /etc/systemd/system/mgu-bt-bridge.service && systemctl daemon-reload && mount -o remount,ro /
 ```
+
+---
+
+## Why Kernel Modules & Native `wicome` Were Not Feasible
+* **Out-of-tree kernel modules (`btusb.ko`, `bluetooth.ko`, `/dev/vhci`):** The MGU kernel (`4.14.198-apl`) omits BlueZ, `CONFIG_BT_VHCI`, and USB Bluetooth drivers, and strictly enforces cryptographic module signing (`CONFIG_MODULE_SIG_FORCE=y`), so loading unsigned `.ko` modules fails with `Required key not available` (`-ENOKEY`).
+* **Native `wicome` stack (`USB_IA` / PTY H4 bridge):** Although `/etc/wicome/ConfigGen_USB_BT_Options.ini` references `Bluetooth.HCI_TRAN = USB_IA`, inspection of `libpal_bt.so` and `libbssservice.so` shows USB/SDIO HCI transports are unimplemented/stubbed, restarting `wicome` triggers `nodestatemanager` watchdog reboots (~18s), and `AlsaRoutingAdapters` exclusively holds `aplmgu` hardware PCM devices (`pcmC0D0p..pcmC0D3c`) expecting I2S audio from the dead internal chip rather than USB isochronous audio.
 
 ---
 
