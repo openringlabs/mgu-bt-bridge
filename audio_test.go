@@ -72,3 +72,38 @@ func TestUpsample8kTo24kSine(t *testing.T) {
 		t.Fatalf("1 kHz sine peak = %d, want ~16000", peak)
 	}
 }
+
+func TestAudioBridgeOnSCOISODataMSBC(t *testing.T) {
+	var enc MSBCEncoder
+	in16 := make([]byte, MSBCFramePCMBytes)
+	for i := 0; i < MSBCFrameSamples; i++ {
+		v := int16(12000 * math.Sin(2*math.Pi*1000*float64(i)/float64(MSBCSampleRate)))
+		binary.LittleEndian.PutUint16(in16[i*2:i*2+2], uint16(v))
+	}
+	h2, err := enc.EncodeH2Packet(in16)
+	if err != nil {
+		t.Fatalf("EncodeH2Packet: %v", err)
+	}
+
+	b := NewAudioBridge(AudioConfig{Enabled: true}, nil)
+	b.active = true
+	b.scoHandle = 0x0041
+	b.codec = 2
+	b.downCh = make(chan []byte, 4)
+
+	scoPkt := make([]byte, 3+len(h2))
+	binary.LittleEndian.PutUint16(scoPkt[0:2], 0x0041)
+	scoPkt[2] = byte(len(h2))
+	copy(scoPkt[3:], h2)
+
+	b.onSCOISOData(scoPkt)
+	select {
+	case pcm24 := <-b.downCh:
+		// 120 samples @ 16 kHz upsample 3:2 -> 180 samples (360 bytes) @ 24 kHz
+		if len(pcm24) != 360 {
+			t.Fatalf("downCh len = %d, want 360 bytes", len(pcm24))
+		}
+	default:
+		t.Fatalf("expected decoded 24 kHz PCM in downCh")
+	}
+}

@@ -180,4 +180,24 @@ func TestPickSCOAltAndRecommendedTXLen(t *testing.T) {
 	} else if rec := (&SCOSession{pktSize: mps}).RecommendedTXLen(); rec != 72 {
 		t.Fatalf("alt=3 RecommendedTXLen = %d, want 72", rec)
 	}
+	if !u.SupportsWBS() {
+		t.Fatalf("expected RTL-like adapter with alt 3/4/5 to support WBS")
+	}
+	if alt, mps := u.pickSCOAltForCodec(60, 2, 0); alt != 4 || mps != 33 {
+		t.Fatalf("mSBC tx=60: got alt=%d mps=%d, want alt=4 mps=33", alt, mps)
+	}
+
+	// CSR8510 BT 2.0 layout (max alt=2, 17B/ms) must stay on narrowband CVSD.
+	csr := &USBTransport{scoAltSizes: map[uint8]uint16{0: 0, 1: 9, 2: 17}}
+	if csr.SupportsWBS() {
+		t.Fatalf("expected BT 2.0 adapter (max mps=17) not to advertise WBS")
+	}
+
+	// Verify transparent HCI voice setting and T2 packet mask for mSBC.
+	if lat, vs, retx, pkt := syncConnParamsForCodec(2); vs != 0x0003 || lat != 0x000d || retx != 0x02 || pkt != 0x03bf {
+		t.Fatalf("mSBC syncConnParams = (0x%04x, 0x%04x, 0x%02x, 0x%04x)", lat, vs, retx, pkt)
+	}
+	if _, vs, _, _ := syncConnParamsForCodec(1); vs != 0x0060 {
+		t.Fatalf("CVSD voice setting = 0x%04x, want 0x0060", vs)
+	}
 }

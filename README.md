@@ -41,9 +41,9 @@ When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding,
 - **L2CAP, SDP & RFCOMM** ([l2cap.go](l2cap.go), [sdp.go](sdp.go), [rfcomm.go](rfcomm.go)): Advertises **HFP Hands-Free (`0x111E`, Ch 2)** and **Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, Ch 1)**.
 - **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct.
 - **Full-Duplex Call Audio** ([audio.go](audio.go), [usb.go](usb.go), [am_helper.js](scripts/am_helper.js), [am_alsa_bridge.py](scripts/am_alsa_bridge.py)):
-  - Claims USB Interface `1` isochronous SCO (`0x83`/`0x03`, auto `alt 2` `17 B/ms` / `alt 3` `25 B/ms`, `3*mps - 3` byte framing).
+  - Claims USB Interface `1` isochronous SCO (`0x83`/`0x03`, auto `alt 2` `17 B/ms` for CVSD; `alt 3`/`4`/`5` up to `49 B/ms` for RTL8761BU eSCO & wideband `mSBC`).
   - Connects `AudioManager` (`0xB020`) via `/usr/bin/node` + `/usr/lib/someip.node` (`uid=13006`) using **`eSimCallSource` (`291`) -> `MediaSink_Front` (`1024`)** (`Telephony Supersede`, pauses FM/DAB Radio during calls and leaves `aapd`'s Gemini/Assistant SmartX devices isolated).
-  - Bridges `8 kHz` SCO PCM <-> `24 kHz` mono `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` via a 6-tap Blackman-windowed sinc FIR upsampler + 7-tap ~3.4 kHz FIR decimator.
+  - Bridges `16 kHz` wideband **mSBC** (`+BCS: 2`, transparent `0x0003` HCI voice, [msbc.go](msbc.go) + 23-tap polyphase FIR `dsp.go`) or `8 kHz` **CVSD** (`+BCS: 1` fallback on legacy adapters) <-> `24 kHz` mono `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO`.
 - **BMW SOME/IP Integration** ([pwf.go](pwf.go), [pwf_watcher.js](scripts/pwf_watcher.js), [hfp.go](hfp.go)):
   - Subscribes as `uid=5000` to `SteeringWheelPushButton` (`0xb505`, `statusTelephoneButton`) to answer incoming calls (`ATA`)—including with in-band ringtone SCO—and hang up active/outgoing calls (`AT+CHUP`).
   - Subscribes to `VehicleCondition` (`0x1531`) to cleanly disconnect active ACL links and disable scan when parked (`PARKEN` / `STANDFUNKTIONEN`), failing open if unavailable.
@@ -117,10 +117,13 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | `-ip` / `-port` | `172.16.222.97` / `7612` | MGU `aapd` listening endpoint |
 | `-keys` | `/var/opt/mgu-bt-bridge/link_keys.json` | Persistent Bluetooth link key store |
 | `-sco-audio` | `true` | Bridge HFP SCO calls to MGU `AudioManager` / `SmartX` |
-| `-sco-alt` / `-sco-tx-len` | `0` / `0` (auto) | Interface `1` ISO altsetting & outgoing SCO payload bytes (`alt 2`/`48 B` for CSR8510; `alt 3`/`72 B` for RTL8761BU eSCO) |
+| `-sco-alt` / `-sco-tx-len` | `0` / `0` (auto) | Interface `1` ISO altsetting & outgoing SCO payload bytes (`alt 2`/`48 B` for CSR8510; `alt 3`/`4`/`5` & `60 B` mSBC or `72 B` CVSD for RTL8761BU) |
+| `-wbs` | `true` | Enable HFP Wideband Speech (`mSBC` `16 kHz` HD Voice via `AT+BAC=1,2`) when supported by USB controller |
+| `-hfp-nrec` | `false` | Keep phone-side HFP EC/NR enabled (`false` sends `AT+NREC=0` after SLC so only car ECNR runs) |
 | `-am-source` / `-am-sink` | `291` / `1024` | `eSimCallSource` -> `MediaSink_Front` (`274` = `AndroidAutoVoice`) |
 | `-am-play-dev` / `-am-cap-dev` | `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` | SmartX 24 kHz mono ALSA playback/capture devices |
 | `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF) & steering-wheel Phone button |
+| `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto / auto-connect (`7`=PAD/key in car, `5`=WOHNEN, `0`=disabled) |
 | `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531` + `0xb505` + `0xb508`) |
 | `-v` | `false` | Verbose HCI/L2CAP/RFCOMM/HFP/SOME/IP logging |
 
@@ -129,7 +132,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 ## Roadmap & Rollback
 
 See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
-- Downlink call playback clock/buffer diagnostics & `16 kHz` wideband `mSBC` (`HD Voice`) support
+- Downlink call playback clock/buffer diagnostics & live MGU verification of `16 kHz` wideband `mSBC` (`HD Voice`) support
 - 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
 
 **Uninstall on MGU:**

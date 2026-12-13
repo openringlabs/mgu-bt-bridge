@@ -30,8 +30,10 @@ type PWFConfig struct {
 	SWPBConfigPath string
 	FCCUConfigPath string
 	ScriptDir      string
-	NodeBin        string
-	OnPhoneButton  func(button, state string)
+	NodeBin            string
+	OnPhoneButton      func(button, state string)
+	OnVehicleCondition func(state int, name string)
+	OnFailOpen         func()
 }
 
 type btPowerControl interface {
@@ -106,6 +108,9 @@ func (c *pwfController) OnState(state int, name string) {
 
 	if prev != state {
 		log.Printf("[PWF] VehicleCondition -> %d (%s)", state, name)
+	}
+	if c.cfg.OnVehicleCondition != nil {
+		c.cfg.OnVehicleCondition(state, name)
 	}
 
 	if wakeNow {
@@ -195,6 +200,9 @@ func (c *pwfController) ResetOnFailure() {
 			log.Printf("[PWF] WARN failed to restore scan on watcher exit: %v", err)
 		}
 	}
+	if c.cfg.OnFailOpen != nil {
+		c.cfg.OnFailOpen()
+	}
 }
 
 func cacheOAPSomeipConfig(dir, globPattern, fileName string) string {
@@ -279,14 +287,21 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 	if !cfg.Enabled && !cfg.BtnEnabled {
 		return
 	}
+	failOpen := func() {
+		if cfg.OnFailOpen != nil {
+			cfg.OnFailOpen()
+		}
+	}
 	if _, err := os.Stat(cfg.NodeBin); err != nil {
 		log.Printf("[PWF] Node binary %s unavailable (%v); skipping SOME/IP watcher (BT stays enabled)", cfg.NodeBin, err)
+		failOpen()
 		return
 	}
 
 	jsPath, cfgPath, swpbPath, fccuPath, err := preparePWFScripts(cfg)
 	if err != nil {
 		log.Printf("[PWF] WARN preparing pwf_watcher.js failed (%v); BT stays enabled", err)
+		failOpen()
 		return
 	}
 
@@ -338,12 +353,14 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			log.Printf("[PWF] WARN StdoutPipe failed (%v); BT stays enabled", err)
+			failOpen()
 			return
 		}
 		cmd.Stderr = os.Stderr
 
 		if err := cmd.Start(); err != nil {
 			log.Printf("[PWF] WARN start pwf_watcher failed (%v); failing open (BT stays enabled)", err)
+			failOpen()
 			return
 		}
 

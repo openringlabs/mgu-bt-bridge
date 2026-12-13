@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -37,7 +38,9 @@ func main() {
 	amCapDev := flag.String("am-cap-dev", "smartx:eSimCallSink_CF_24_MONO", "SmartX ALSA capture device")
 	scoAlt := flag.Uint("sco-alt", 0, "USB Interface 1 ISO altsetting (0=auto, 2=17B, 3=25B, 4=33B, 5=49B)")
 	scoTXLen := flag.Uint("sco-tx-len", 0, "Override outgoing SCO packet payload bytes (0=controller tx_len)")
+	wbs := flag.Bool("wbs", true, "Enable HFP Wideband Speech (mSBC 16 kHz HD Voice) when supported by the USB controller")
 	hfpVGS := flag.Int("hfp-vgs", 15, "Initial HFP speaker gain 0..15 sent via AT+VGS after SLC (-1=disabled)")
+	hfpNREC := flag.Bool("hfp-nrec", false, "Keep phone-side HFP EC/NR enabled (false sends AT+NREC=0 after SLC so only car ECNR runs)")
 	scriptDir := flag.String("script-dir", "/var/opt/mgu-bt-bridge", "Directory for extracted helper scripts")
 	pythonBin := flag.String("python", "/var/opt/mgu-python/versions/1.0.3/bin/python3", "Python3 binary path")
 	nodeBin := flag.String("node", "/usr/bin/node", "Node.js binary path")
@@ -47,6 +50,7 @@ func main() {
 	pwfPoll := flag.Duration("pwf-poll", 3*time.Second, "Fallback VehicleCondition poll interval if getter is present")
 	pwfUID := flag.Uint("pwf-uid", 5000, "UID/GID for SOME/IP watcher (5000=HMI allows PWF+Buttons, 12201=oap-mainapp PWF-only)")
 	pwfConfig := flag.String("pwf-config", "", "Optional explicit path to de_bmw_infrastructure_VehicleCondition.json")
+	aaMinPWF := flag.Int("aa-min-pwf", 7, "Minimum VehicleCondition state to start Android Auto / auto-connect (7=PAD/key in car, 5=WOHNEN, 0=disabled)")
 	btnWatch := flag.Bool("btn-watch", true, "Monitor BMW steering-wheel Phone button over SOME/IP to answer/hangup HFP calls")
 	verbose := flag.Bool("v", false, "Verbose protocol logging")
 	flag.Parse()
@@ -72,6 +76,15 @@ func main() {
 	}, *verbose)
 
 	l2cap.RegisterPSM(l2capPSMSDP, sdp)
+	wbsActive := *wbs && usb.SupportsWBS()
+	hfp.SetWBSEnabled(wbsActive)
+	hfp.SetDisablePhoneNREC(!*hfpNREC)
+	if wbsActive {
+		log.Printf("[HFP] Wideband Speech (mSBC 16 kHz) enabled (AT+BAC=1,2)")
+	} else {
+		log.Printf("[HFP] Narrowband Speech (CVSD 8 kHz) only (wbs=%v, supportsWBS=%v)", *wbs, usb.SupportsWBS())
+	}
+
 	l2cap.RegisterPSM(l2capPSMRFCOMM, rfcomm)
 	rfcomm.RegisterChannel(1, aa)
 	rfcomm.RegisterChannel(2, hfp)
@@ -91,13 +104,20 @@ func main() {
 		NodeBin:     *nodeBin,
 	}, usb)
 
+	hfp.OnCodecSelected = func(codec uint8) {
+		if err := hci.SetVoiceCodec(codec); err != nil {
+			log.Printf("[HCI] ERR SetVoiceCodec(%d): %v", codec, err)
+		}
+	}
+
 	hci.OnL2CAPPDU = l2cap.HandlePDU
 	hci.OnACLDisconnected = func(handle uint16, reason byte) {
 		audio.StopCall()
 		l2cap.HandleDisconnect(handle)
 	}
 	hci.OnSCOConnected = func(handle uint16, txPktLen uint16, rxPktLen uint16) {
-		go audio.StartCall(handle, txPktLen)
+		codec := hci.VoiceCodec()
+		go audio.StartCall(handle, txPktLen, codec)
 	}
 	hci.OnSCODisconnected = func(handle uint16, reason byte) {
 		audio.StopCall()
@@ -135,22 +155,48 @@ func main() {
 		log.Fatalf("ERR HCI Init: %v", err)
 	}
 
+	var onVehicleCondition func(state int, name string)
+	var onPWFFailOpen func()
+	if *pwfWatch && *aaMinPWF > 0 {
+		hci.SetAAAllowed(false)
+		aa.SetAllowed(false)
+		log.Printf("[AA] Key/ignition gate active (VehicleCondition >= %d required to start Android Auto)", *aaMinPWF)
+		var gateKnown, prevAllowed bool
+		setAAGate := func(allowed bool, reason string) {
+			hci.SetAAAllowed(allowed)
+			aa.SetAllowed(allowed)
+			if !gateKnown || prevAllowed != allowed {
+				gateKnown = true
+				prevAllowed = allowed
+				log.Printf("[AA] Key/ignition gate -> allowed=%v (%s)", allowed, reason)
+			}
+		}
+		onVehicleCondition = func(state int, name string) {
+			setAAGate(state >= *aaMinPWF, fmt.Sprintf("VehicleCondition=%d %s", state, name))
+		}
+		onPWFFailOpen = func() {
+			setAAGate(true, "PWF watcher unavailable; failing open")
+		}
+	}
+
 	if *autoConnect {
 		go hci.AutoConnectLoop(stopCh, *autoInterval, *autoWindow)
 	}
 	if *pwfWatch || *btnWatch {
 		go StartPWFWatcher(stopCh, PWFConfig{
-			Enabled:      *pwfWatch,
-			MaxParkState: *pwfMaxPark,
-			Debounce:     *pwfDebounce,
-			PollInterval: *pwfPoll,
-			BtnEnabled:   *btnWatch,
-			BtnDebug:     *verbose,
-			UID:          uint32(*pwfUID),
-			GID:          uint32(*pwfUID),
-			ConfigPath:   *pwfConfig,
-			ScriptDir:    *scriptDir,
-			NodeBin:      *nodeBin,
+			Enabled:            *pwfWatch,
+			MaxParkState:       *pwfMaxPark,
+			Debounce:           *pwfDebounce,
+			PollInterval:       *pwfPoll,
+			BtnEnabled:         *btnWatch,
+			BtnDebug:           *verbose,
+			UID:                uint32(*pwfUID),
+			GID:                uint32(*pwfUID),
+			ConfigPath:         *pwfConfig,
+			ScriptDir:          *scriptDir,
+			NodeBin:            *nodeBin,
+			OnVehicleCondition: onVehicleCondition,
+			OnFailOpen:         onPWFFailOpen,
 			OnPhoneButton: func(btn, state string) {
 				if btn == "TEL" && state == "DOWN" {
 					action := hfp.HandlePhoneButton(hci.HasActiveSCO())

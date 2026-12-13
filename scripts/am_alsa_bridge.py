@@ -14,9 +14,9 @@ RATE = 24000
 CHANNELS = 1
 CHUNK_FRAMES = 72  # 3ms at 24kHz -> 24 samples @ 8kHz (exact 1x 48B SCO pkt)
 CHUNK_BYTES = CHUNK_FRAMES * 2
-PLAY_LATENCY_US = 48000  # 48ms playback buffer prevents USB/SmartX jitter underruns
+PLAY_LATENCY_US = 30000  # 30ms playback buffer avoids jitter underruns while keeping echo tail low
 CAP_LATENCY_US = 18000   # 18ms capture buffer keeps mic uplink latency low
-PREFILL_FRAMES = 288     # 12ms silence prefill before playback starts
+PREFILL_FRAMES = 144     # 6ms silence prefill before playback starts
 
 def open_pcm(name, stream, latency_us):
     pcm = ctypes.c_void_p()

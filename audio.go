@@ -46,6 +46,7 @@ type AudioBridge struct {
 	active      bool
 	scoHandle   uint16
 	txPktLen    uint16
+	codec       uint8 // 1 = CVSD (8 kHz), 2 = mSBC (16 kHz)
 	scoSess     *SCOSession
 	amConnID    int
 	amMicConnID int
@@ -56,6 +57,11 @@ type AudioBridge struct {
 	prevDown    int16
 	downHist    [6]int32
 	rxAccum     []byte
+	msbcEnc     MSBCEncoder
+	msbcDec     MSBCDecoder
+	msbcAccum   []byte
+	resampUp    Resample16to24
+	resampDn    Resample24to16
 	rxBytes     uint64
 	rxPkts      uint64
 	rxBad       uint64
@@ -138,9 +144,12 @@ func (b *AudioBridge) runAMHelper(jsPath string, args ...string) (string, error)
 	return line, nil
 }
 
-func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
+func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 	if !b.cfg.Enabled {
 		return
+	}
+	if codec != 2 {
+		codec = 1
 	}
 	b.StopCall()
 
@@ -150,10 +159,14 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 		return
 	}
 
+	defaultTX := uint16(48)
+	if codec == 2 {
+		defaultTX = MSBCH2FrameBytes
+	}
 	if b.cfg.SCOTXLen > 0 {
 		txPktLen = b.cfg.SCOTXLen
 	} else if txPktLen == 0 || txPktLen > 120 {
-		txPktLen = 48
+		txPktLen = defaultTX
 	}
 
 	// 1. Connect AudioManager route via one-shot SOME/IP call as uid=13006 (cia_13006)
@@ -194,6 +207,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 	b.active = true
 	b.scoHandle = handle
 	b.txPktLen = txPktLen
+	b.codec = codec
 	b.amConnID = amConnID
 	b.amMicConnID = amMicConnID
 	b.stopCh = stopCh
@@ -201,6 +215,11 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 	b.prevDown = 0
 	b.downHist = [6]int32{}
 	b.rxAccum = nil
+	b.msbcEnc = MSBCEncoder{}
+	b.msbcDec = MSBCDecoder{}
+	b.msbcAccum = nil
+	b.resampUp = Resample16to24{}
+	b.resampDn = Resample24to16{}
 	b.rxBytes = 0
 	b.rxPkts = 0
 	b.rxBad = 0
@@ -212,7 +231,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 	b.micPeak = 0
 	b.mu.Unlock()
 
-	scoSess, err := b.usb.StartSCOForConfig(int(txPktLen), b.cfg.SCOAlt, b.onSCOISOData)
+	scoSess, err := b.usb.StartSCOForCodec(int(txPktLen), codec, b.cfg.SCOAlt, b.onSCOISOData)
 	if err != nil {
 		log.Printf("[AUDIO] ERR StartSCO: %v", err)
 		b.StopCall()
@@ -227,7 +246,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 	}
 	b.scoSess = scoSess
 	if b.cfg.SCOTXLen == 0 && b.usb != nil && len(b.usb.scoAltSizes) > 0 {
-		if rec := scoSess.RecommendedTXLen(); rec > 0 && rec <= 120 {
+		if rec := scoSess.RecommendedTXLen(); rec > 0 && rec <= 252 {
 			txPktLen = uint16(rec)
 			b.txPktLen = txPktLen
 		}
@@ -270,9 +289,9 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16) {
 
 	// 4. Downlink writer, Uplink reader, and 3s stats ticker
 	go b.downlinkLoop(alsaStdin, downCh, stopCh)
-	go b.uplinkLoop(alsaStdout, stopCh, scoSess, handle, int(txPktLen))
+	go b.uplinkLoop(alsaStdout, stopCh, scoSess, handle, int(txPktLen), codec)
 	go b.statsLoop(stopCh, scoSess)
-	log.Printf("[AUDIO] *** FULL-DUPLEX CALL AUDIO ACTIVE (handle=0x%04x, tx=%d) ***", handle, txPktLen)
+	log.Printf("[AUDIO] *** FULL-DUPLEX CALL AUDIO ACTIVE (handle=0x%04x, codec=%d, tx=%d, alt=%d) ***", handle, codec, txPktLen, scoSess.alt)
 }
 
 func (b *AudioBridge) downlinkLoop(alsaStdin io.WriteCloser, downCh <-chan []byte, stopCh <-chan struct{}) {
@@ -332,7 +351,7 @@ func (b *AudioBridge) onSCOISOData(chunk []byte) {
 		h := rawHdr & 0x0fff
 		pktStatus := (rawHdr >> 12) & 0x03
 		pktLen := int(b.rxAccum[2])
-		if h != handle || pktLen == 0 || pktLen > 120 || pktLen%2 != 0 {
+		if h != handle || pktLen == 0 || pktLen > 252 || (b.codec != 2 && pktLen%2 != 0) {
 			// Resynchronize stream byte-by-byte
 			b.rxAccum = b.rxAccum[1:]
 			b.rxResyncs++
@@ -341,13 +360,27 @@ func (b *AudioBridge) onSCOISOData(chunk []byte) {
 		if len(b.rxAccum) < 3+pktLen {
 			break
 		}
-		pcm8 := b.rxAccum[3 : 3+pktLen]
+		payload := b.rxAccum[3 : 3+pktLen]
 		b.rxAccum = b.rxAccum[3+pktLen:]
 		b.rxPkts++
 		if pktStatus != 0 {
 			b.rxBad++
 		}
-		pcm24k = append(pcm24k, upsample8kTo24k(&b.downHist, &b.prevDown, pcm8, pktStatus != 0)...)
+		if b.codec == 2 {
+			inChunk := payload
+			if pktStatus == 2 && len(b.msbcAccum) == 0 {
+				inChunk = nil
+			}
+			pcm16k, _, badFrames := b.msbcDec.DecodeStream(&b.msbcAccum, inChunk, pktStatus != 0)
+			if pktStatus == 0 && badFrames > 0 {
+				b.rxBad += uint64(badFrames)
+			}
+			if len(pcm16k) > 0 {
+				pcm24k = append(pcm24k, b.resampUp.Process(pcm16k)...)
+			}
+		} else {
+			pcm24k = append(pcm24k, upsample8kTo24k(&b.downHist, &b.prevDown, payload, pktStatus != 0)...)
+		}
 	}
 	if len(pcm24k) > 0 {
 		select {
@@ -400,13 +433,17 @@ func upsample8kTo24k(hist *[6]int32, prevDown *int16, pcm8 []byte, bad bool) []b
 	return out
 }
 
-func (b *AudioBridge) uplinkLoop(micOut io.ReadCloser, stopCh <-chan struct{}, sco *SCOSession, handle uint16, txPktLen int) {
-	// 7-tap low-pass FIR (~3.4 kHz @ 24 kHz, Q10 fixed-point, sum=1024) before 3:1 decimation
-	buf := make([]byte, 144) // 3ms @ 24kHz = 72 samples -> 24 samples @ 8kHz (1x 48B SCO pkt)
+func (b *AudioBridge) uplinkLoop(micOut io.ReadCloser, stopCh <-chan struct{}, sco *SCOSession, handle uint16, txPktLen int, codec uint8) {
+	readSize := 144 // 3ms @ 24kHz = 72 samples -> 24 samples @ 8kHz (1x 48B CVSD pkt)
+	if codec == 2 {
+		readSize = 360 // 7.5ms @ 24kHz = 180 samples -> 120 samples @ 16kHz (1x 60B mSBC H2 pkt)
+	}
+	buf := make([]byte, readSize)
 	var hist [160]int32
-	histLen := 4 // 4-sample overlap for symmetric 7-tap filter
+	histLen := 4 // 4-sample overlap for symmetric 7-tap CVSD anti-alias filter
 	var rem []byte
-	var scoPCM []byte
+	var pcm16Rem []byte
+	var scoAir []byte
 
 	for {
 		select {
@@ -437,41 +474,61 @@ func (b *AudioBridge) uplinkLoop(micOut io.ReadCloser, stopCh <-chan struct{}, s
 			b.micPeak = chunkPeak
 		}
 		b.mu.Unlock()
-		rem = append(rem, buf[:n]...)
-		for len(rem) >= 6 {
-			nSamples := len(rem) / 2
-			usable := (nSamples / 3) * 3
-			if usable > len(hist)-histLen {
-				usable = ((len(hist) - histLen) / 3) * 3
+
+		if codec == 2 {
+			pcm16k := b.resampDn.Process(buf[:n])
+			pcm16Rem = append(pcm16Rem, pcm16k...)
+			for len(pcm16Rem) >= MSBCFramePCMBytes {
+				h2Pkt, encErr := b.msbcEnc.EncodeH2Packet(pcm16Rem[:MSBCFramePCMBytes])
+				pcm16Rem = pcm16Rem[MSBCFramePCMBytes:]
+				if encErr == nil {
+					scoAir = append(scoAir, h2Pkt...)
+				}
 			}
-			total := histLen + usable
-			for i := 0; i < usable; i++ {
-				hist[histLen+i] = int32(int16(binary.LittleEndian.Uint16(rem[i*2 : i*2+2])))
+		} else {
+			rem = append(rem, buf[:n]...)
+			for len(rem) >= 6 {
+				nSamples := len(rem) / 2
+				usable := (nSamples / 3) * 3
+				if usable > len(hist)-histLen {
+					usable = ((len(hist) - histLen) / 3) * 3
+				}
+				total := histLen + usable
+				for i := 0; i < usable; i++ {
+					hist[histLen+i] = int32(int16(binary.LittleEndian.Uint16(rem[i*2 : i*2+2])))
+				}
+				rem = rem[usable*2:]
+				for idx := 3; idx+3 < total; idx += 3 {
+					// Coeffs [38, 122, 218, 268, 218, 122, 38] -> sum 1024
+					acc := 38*(hist[idx-3]+hist[idx+3]) +
+						122*(hist[idx-2]+hist[idx+2]) +
+						218*(hist[idx-1]+hist[idx+1]) +
+						268*hist[idx]
+					var sample [2]byte
+					binary.LittleEndian.PutUint16(sample[:], uint16(clampS16(acc>>10)))
+					scoAir = append(scoAir, sample[:]...)
+				}
+				copy(hist[0:4], hist[total-4:total])
+				histLen = 4
 			}
-			rem = rem[usable*2:]
-			for idx := 3; idx+3 < total; idx += 3 {
-				// Coeffs [38, 122, 218, 268, 218, 122, 38] -> sum 1024
-				acc := 38*(hist[idx-3]+hist[idx+3]) +
-					122*(hist[idx-2]+hist[idx+2]) +
-					218*(hist[idx-1]+hist[idx+1]) +
-					268*hist[idx]
-				var sample [2]byte
-				binary.LittleEndian.PutUint16(sample[:], uint16(clampS16(acc>>10)))
-				scoPCM = append(scoPCM, sample[:]...)
-			}
-			copy(hist[0:4], hist[total-4:total])
-			histLen = 4
 		}
-		if len(scoPCM) > txPktLen*6 {
-			// Cap queued TX audio (~18ms) so transient stalls cannot build persistent mic delay
-			scoPCM = scoPCM[len(scoPCM)-txPktLen*2:]
+		if len(scoAir) > txPktLen*6 {
+			// Cap queued TX audio (~18ms-45ms) so transient stalls cannot build persistent mic delay
+			if codec == 2 {
+				dropFrames := (len(scoAir) - txPktLen*2) / MSBCH2FrameBytes
+				if dropFrames > 0 && dropFrames*MSBCH2FrameBytes < len(scoAir) {
+					scoAir = scoAir[dropFrames*MSBCH2FrameBytes:]
+				}
+			} else {
+				scoAir = scoAir[len(scoAir)-txPktLen*2:]
+			}
 		}
-		for len(scoPCM) >= txPktLen {
+		for len(scoAir) >= txPktLen {
 			pkt := make([]byte, 3+txPktLen)
 			binary.LittleEndian.PutUint16(pkt[0:2], handle&0x0fff)
 			pkt[2] = byte(txPktLen)
-			copy(pkt[3:], scoPCM[:txPktLen])
-			scoPCM = scoPCM[txPktLen:]
+			copy(pkt[3:], scoAir[:txPktLen])
+			scoAir = scoAir[txPktLen:]
 			sco.WriteSCO(pkt)
 			b.mu.Lock()
 			b.txPkts++

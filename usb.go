@@ -457,10 +457,38 @@ func (s *SCOSession) RecommendedTXLen() int {
 	return 48
 }
 
+func (u *USBTransport) SupportsWBS() bool {
+	if u == nil {
+		return false
+	}
+	for _, alt := range []uint8{4, 5, 3} {
+		if mps, ok := u.scoAltSizes[alt]; ok && mps >= 25 && mps <= 49 {
+			return true
+		}
+	}
+	return false
+}
+
 func (u *USBTransport) pickSCOAlt(txPktLen int, forcedAlt uint8) (uint8, int) {
+	return u.pickSCOAltForCodec(txPktLen, 1, forcedAlt)
+}
+
+func (u *USBTransport) pickSCOAltForCodec(txPktLen int, codec uint8, forcedAlt uint8) (uint8, int) {
 	if forcedAlt > 0 {
 		if mps, ok := u.scoAltSizes[forcedAlt]; ok && mps > 0 && int(mps) <= 49 {
 			return forcedAlt, int(mps)
+		}
+	}
+	if codec == 2 && len(u.scoAltSizes) > 0 {
+		// Wideband mSBC uses 60-byte H2 frames (63B w/ HCI header): prefer alt 4 (33 B/ms) or alt 5 (49 B/ms), fallback alt 3 (25 B/ms).
+		need := 3 + txPktLen
+		if need < 63 {
+			need = 63
+		}
+		for _, alt := range []uint8{4, 5, 3} {
+			if mps, ok := u.scoAltSizes[alt]; ok && mps > 0 && int(mps) <= 49 && int(mps)*3 >= need {
+				return alt, int(mps)
+			}
 		}
 	}
 	if len(u.scoAltSizes) > 0 && txPktLen > 48 {
@@ -479,7 +507,11 @@ func (u *USBTransport) StartSCO(onData func([]byte)) (*SCOSession, error) {
 }
 
 func (u *USBTransport) StartSCOForConfig(txPktLen int, forcedAlt uint8, onData func([]byte)) (*SCOSession, error) {
-	alt, pktSize := u.pickSCOAlt(txPktLen, forcedAlt)
+	return u.StartSCOForCodec(txPktLen, 1, forcedAlt, onData)
+}
+
+func (u *USBTransport) StartSCOForCodec(txPktLen int, codec uint8, forcedAlt uint8, onData func([]byte)) (*SCOSession, error) {
+	alt, pktSize := u.pickSCOAltForCodec(txPktLen, codec, forcedAlt)
 	fd := u.file.Fd()
 	iface := uint32(1)
 	if _, err := ioctl(fd, usbdevfsClaimInterface, unsafe.Pointer(&iface)); err != nil {

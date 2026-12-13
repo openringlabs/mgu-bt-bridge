@@ -38,19 +38,51 @@ type AAHandler struct {
 	cfg     AAConfig
 	verbose bool
 
-	mu      sync.Mutex
-	session *RFCOMMSession
-	dlci    uint8
-	state   AAState
-	rxBuf   []byte
-	gen     uint64
+	mu           sync.Mutex
+	session      *RFCOMMSession
+	dlci         uint8
+	state        AAState
+	rxBuf        []byte
+	gen          uint64
+	allowed      bool
+	sendOverride func(pkt []byte)
 }
 
 func NewAAHandler(cfg AAConfig, verbose bool) *AAHandler {
 	return &AAHandler{
 		cfg:     cfg,
 		verbose: verbose,
+		allowed: true,
 	}
+}
+
+// SetAllowed controls whether Android Auto Wi-Fi handoff (WifiStartRequest) is permitted.
+// If Channel 1 is already open and waiting when allowed transitions to true, the handoff starts immediately.
+func (a *AAHandler) SetAllowed(allowed bool) {
+	a.mu.Lock()
+	prev := a.allowed
+	a.allowed = allowed
+	var startGen uint64
+	shouldStart := !prev && allowed && (a.session != nil || a.sendOverride != nil) && a.state == aaChannelOpen
+	if shouldStart {
+		startGen = a.gen
+	}
+	a.mu.Unlock()
+
+	if prev != allowed {
+		log.Printf("[AA] Android Auto start gate -> allowed=%v", allowed)
+	}
+	if shouldStart {
+		log.Printf("[AA] Vehicle gate cleared with Ch 1 open -> starting Android Auto handoff")
+		go a.launchHandshake(startGen)
+	}
+}
+
+func (a *AAHandler) IsAllowed() bool {
+	a.mu.Lock()
+	allowed := a.allowed
+	a.mu.Unlock()
+	return allowed
 }
 
 func appendVarint(buf []byte, v uint32) []byte {
@@ -105,38 +137,44 @@ func (a *AAHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
 	a.rxBuf = nil
 	a.gen++
 	gen := a.gen
+	allowed := a.allowed
 	a.mu.Unlock()
 
 	log.Printf("[AA] *** PHONE CONNECTED TO ANDROID AUTO RFCOMM CHANNEL 1! ***")
+	if !allowed {
+		log.Printf("[AA] Holding WifiStartRequest (key/ignition VehicleCondition gate not met yet)")
+		return
+	}
+	go a.launchHandshake(gen)
+}
 
+func (a *AAHandler) launchHandshake(gen uint64) {
 	// Stage 1: 300ms after open -> WifiStartRequest
 	// Stage 2: 500ms later -> proactive WifiInfoResponse if not already sent
 	// Stage 3: 4s retry guard -> re-send WifiInfoResponse if not complete
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		if !a.isGenActive(gen) {
-			return
-		}
-		a.sendWifiStart(gen)
+	time.Sleep(300 * time.Millisecond)
+	if !a.isGenActive(gen) || !a.IsAllowed() {
+		return
+	}
+	a.sendWifiStart(gen)
 
-		time.Sleep(500 * time.Millisecond)
-		a.mu.Lock()
-		shouldProactive := a.gen == gen && a.session != nil && a.state == aaSentStartReq
-		a.mu.Unlock()
-		if shouldProactive {
-			log.Printf("[AA] Proactively transmitting WifiInfoResponse...")
-			a.sendWifiInfo(gen)
-		}
+	time.Sleep(500 * time.Millisecond)
+	a.mu.Lock()
+	shouldProactive := a.gen == gen && (a.session != nil || a.sendOverride != nil) && a.state == aaSentStartReq && a.allowed
+	a.mu.Unlock()
+	if shouldProactive {
+		log.Printf("[AA] Proactively transmitting WifiInfoResponse...")
+		a.sendWifiInfo(gen)
+	}
 
-		time.Sleep(4 * time.Second)
-		a.mu.Lock()
-		shouldRetry := a.gen == gen && a.session != nil && a.state == aaSentInfoResp
-		a.mu.Unlock()
-		if shouldRetry {
-			log.Printf("[AA] Retry guard: Re-transmitting WifiInfoResponse...")
-			a.sendWifiInfo(gen)
-		}
-	}()
+	time.Sleep(4 * time.Second)
+	a.mu.Lock()
+	shouldRetry := a.gen == gen && (a.session != nil || a.sendOverride != nil) && a.state == aaSentInfoResp && a.allowed
+	a.mu.Unlock()
+	if shouldRetry {
+		log.Printf("[AA] Retry guard: Re-transmitting WifiInfoResponse...")
+		a.sendWifiInfo(gen)
+	}
 }
 
 func (a *AAHandler) OnRFCOMMClose(session *RFCOMMSession, dlci uint8) {
@@ -153,12 +191,25 @@ func (a *AAHandler) OnRFCOMMClose(session *RFCOMMSession, dlci uint8) {
 func (a *AAHandler) isGenActive(gen uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.gen == gen && a.session != nil
+	return a.gen == gen && (a.session != nil || a.sendOverride != nil)
+}
+
+func (a *AAHandler) sendPacket(sess *RFCOMMSession, dlci uint8, pkt []byte) {
+	a.mu.Lock()
+	ov := a.sendOverride
+	a.mu.Unlock()
+	if ov != nil {
+		ov(pkt)
+		return
+	}
+	if sess != nil {
+		sess.SendData(dlci, pkt)
+	}
 }
 
 func (a *AAHandler) sendWifiStart(gen uint64) {
 	a.mu.Lock()
-	if a.gen != gen || a.session == nil {
+	if a.gen != gen || (a.session == nil && a.sendOverride == nil) || !a.allowed {
 		a.mu.Unlock()
 		return
 	}
@@ -168,13 +219,13 @@ func (a *AAHandler) sendWifiStart(gen uint64) {
 	a.mu.Unlock()
 
 	pkt := a.buildWifiStartRequest()
-	sess.SendData(dlci, pkt)
+	a.sendPacket(sess, dlci, pkt)
 	log.Printf("[AA >>] SENT WifiStartRequest (%s:%d) hex=%s", a.cfg.IP, a.cfg.Port, hex.EncodeToString(pkt))
 }
 
 func (a *AAHandler) sendWifiInfo(gen uint64) {
 	a.mu.Lock()
-	if a.gen != gen || a.session == nil {
+	if a.gen != gen || (a.session == nil && a.sendOverride == nil) || !a.allowed {
 		a.mu.Unlock()
 		return
 	}
@@ -186,7 +237,7 @@ func (a *AAHandler) sendWifiInfo(gen uint64) {
 	a.mu.Unlock()
 
 	pkt := a.buildWifiInfoResponse()
-	sess.SendData(dlci, pkt)
+	a.sendPacket(sess, dlci, pkt)
 	log.Printf("[AA >>] SENT WifiInfoResponse (SSID=%q BSSID=%s) hex=%s", a.cfg.SSID, a.cfg.BSSID, hex.EncodeToString(pkt))
 }
 
@@ -214,6 +265,10 @@ func (a *AAHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byte
 
 		switch msgID {
 		case msgWifiInfoRequest:
+			if !a.IsAllowed() {
+				log.Printf("[AA <<] -> MSG_WIFI_INFO_REQUEST held (key/ignition gate not cleared)")
+				continue
+			}
 			log.Printf("[AA <<] -> MSG_WIFI_INFO_REQUEST: Answering immediately!")
 			a.sendWifiInfo(gen)
 		case msgWifiStartResponse:

@@ -97,7 +97,9 @@ type HCIManager struct {
 	outDoneCh  chan byte // status byte from Connection_Complete
 
 	scoHandle   uint16
+	voiceCodec  uint8 // 1 = CVSD (0x0060), 2 = mSBC transparent (0x0003)
 	parked      bool
+	aaAllowed   bool
 	scanEnabled bool
 	wakeCh      chan struct{}
 
@@ -111,13 +113,15 @@ type HCIManager struct {
 
 func NewHCIManager(usb *USBTransport, keysPath string, verbose bool) *HCIManager {
 	m := &HCIManager{
-		usb:      usb,
-		verbose:  verbose,
-		aclMTU:   310, // safe default, updated by Read_Buffer_Size
-		waiters:  make(map[uint16]chan []byte),
-		conns:    make(map[uint16]*ACLConn),
-		keysPath:    keysPath,
-		linkKeys:    make(map[string]string),
+		usb:        usb,
+		verbose:    verbose,
+		aclMTU:     310, // safe default, updated by Read_Buffer_Size
+		waiters:    make(map[uint16]chan []byte),
+		conns:      make(map[uint16]*ACLConn),
+		keysPath:   keysPath,
+		linkKeys:   make(map[string]string),
+		voiceCodec:  1,
+		aaAllowed:   true,
 		scanEnabled: true,
 		wakeCh:      make(chan struct{}, 1),
 	}
@@ -374,6 +378,9 @@ func (m *HCIManager) Init(deviceName string, cod uint32) error {
 	_, _ = m.cmdSync(hciWritePageTimeout, []byte{0x00, 0x20})
 
 	// Voice setting 0x0060: 16-bit 2's complement Linear PCM, CVSD air coding
+	m.connMu.Lock()
+	m.voiceCodec = 1
+	m.connMu.Unlock()
 	_, _ = m.cmdSync(hciWriteVoiceSetting, []byte{0x60, 0x00})
 
 	// Try SSP (will be rejected on BT 2.0 CSR8510, that's expected)
@@ -431,15 +438,18 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		copy(addr[:], params[0:6])
 		linkType := params[9]
 		if linkType == 0 || linkType == 2 {
-			log.Printf("[HCI] >>> Incoming SCO/eSCO request from %s (linkType=%d) -> Accepting", formatBDAddr(addr), linkType)
+			codec := m.VoiceCodec()
+			maxLatency, voiceSetting, retxEffort, pktType := syncConnParamsForCodec(codec)
+			log.Printf("[HCI] >>> Incoming SCO/eSCO request from %s (linkType=%d, codec=%d, voice=0x%04x) -> Accepting",
+				formatBDAddr(addr), linkType, codec, voiceSetting)
 			reply := make([]byte, 21)
 			copy(reply[0:6], addr[:])
-			binary.LittleEndian.PutUint32(reply[6:10], 8000)   // TX bandwidth
-			binary.LittleEndian.PutUint32(reply[10:14], 8000)  // RX bandwidth
-			binary.LittleEndian.PutUint16(reply[14:16], 0x000a) // Max latency 10ms
-			binary.LittleEndian.PutUint16(reply[16:18], 0x0060) // Voice setting: 16-bit Linear PCM -> CVSD
-			reply[18] = 0xff                                    // Retransmission effort: don't care
-			binary.LittleEndian.PutUint16(reply[19:21], 0x003f) // HV1|HV2|HV3|EV3|EV4|EV5
+			binary.LittleEndian.PutUint32(reply[6:10], 8000)         // TX bandwidth
+			binary.LittleEndian.PutUint32(reply[10:14], 8000)        // RX bandwidth
+			binary.LittleEndian.PutUint16(reply[14:16], maxLatency)  // Max latency
+			binary.LittleEndian.PutUint16(reply[16:18], voiceSetting) // 0x0060 CVSD or 0x0003 transparent mSBC
+			reply[18] = retxEffort                                   // Retransmission effort
+			binary.LittleEndian.PutUint16(reply[19:21], pktType)     // Allowed SCO/eSCO packet types
 			_ = m.usb.SendCommand(hciAcceptSyncConnReq, reply)
 			return
 		}
@@ -513,6 +523,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		} else {
 			delete(m.conns, handle)
 		}
+		aclRemaining := len(m.conns)
 		m.connMu.Unlock()
 		if isSCO {
 			log.Printf("[HCI] --- SCO/eSCO link DISCONNECTED (handle=0x%04x, reason=0x%02x)", handle, reason)
@@ -520,6 +531,9 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 				m.OnSCODisconnected(handle, reason)
 			}
 			return
+		}
+		if aclRemaining == 0 && m.VoiceCodec() != 1 {
+			go func() { _ = m.SetVoiceCodec(1) }()
 		}
 		log.Printf("[HCI] --- ACL link DISCONNECTED (handle=0x%04x, reason=0x%02x)", handle, reason)
 		if m.OnACLDisconnected != nil {
@@ -822,7 +836,7 @@ func (m *HCIManager) AutoConnectLoop(stopCh <-chan struct{}, interval, window ti
 		default:
 		}
 
-		if m.IsParked() {
+		if m.IsParked() || !m.IsAAAllowed() {
 			select {
 			case <-stopCh:
 				return
@@ -852,10 +866,10 @@ func (m *HCIManager) AutoConnectLoop(stopCh <-chan struct{}, interval, window ti
 			continue
 		}
 
-		if !m.HasActiveConn() && !m.IsParked() {
+		if !m.HasActiveConn() && !m.IsParked() && m.IsAAAllowed() {
 			addrs := m.SavedAddrs()
 			for _, addr := range addrs {
-				if m.HasActiveConn() || m.IsParked() {
+				if m.HasActiveConn() || m.IsParked() || !m.IsAAAllowed() {
 					break
 				}
 				select {
@@ -884,4 +898,70 @@ func (m *HCIManager) AutoConnectLoop(stopCh <-chan struct{}, interval, window ti
 		case <-time.After(interval):
 		}
 	}
+}
+
+func syncConnParamsForCodec(codec uint8) (maxLatency uint16, voiceSetting uint16, retxEffort byte, pktType uint16) {
+	if codec == 2 {
+		// HFP 1.7 T2 mSBC parameters: 13ms max latency, transparent 0x0003 voice setting, 2-EV3 + EV3 allowed.
+		return 0x000d, 0x0003, 0x02, 0x03bf
+	}
+	return 0x000a, 0x0060, 0xff, 0x003f
+}
+
+// SetAAAllowed gates auto-connect paging until vehicle key/ignition conditions permit AA.
+func (m *HCIManager) SetAAAllowed(allowed bool) {
+	m.connMu.Lock()
+	prev := m.aaAllowed
+	m.aaAllowed = allowed
+	m.connMu.Unlock()
+	if allowed && !prev {
+		select {
+		case m.wakeCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (m *HCIManager) IsAAAllowed() bool {
+	m.connMu.RLock()
+	allowed := m.aaAllowed
+	m.connMu.RUnlock()
+	return allowed
+}
+
+// VoiceCodec returns the active HFP codec ID (1=CVSD, 2=mSBC).
+func (m *HCIManager) VoiceCodec() uint8 {
+	m.connMu.RLock()
+	codec := m.voiceCodec
+	m.connMu.RUnlock()
+	if codec == 2 {
+		return 2
+	}
+	return 1
+}
+
+// SetVoiceCodec updates the controller's HCI voice setting for CVSD (1 -> 0x0060) or mSBC (2 -> 0x0003).
+func (m *HCIManager) SetVoiceCodec(codec uint8) error {
+	if codec != 2 {
+		codec = 1
+	}
+	m.connMu.Lock()
+	m.voiceCodec = codec
+	m.connMu.Unlock()
+
+	_, vs, _, _ := syncConnParamsForCodec(codec)
+	var p [2]byte
+	binary.LittleEndian.PutUint16(p[:], vs)
+	if m.usb == nil {
+		return nil
+	}
+	resp, err := m.cmdSync(hciWriteVoiceSetting, p[:])
+	if err != nil {
+		return fmt.Errorf("Write_Voice_Setting(0x%04x): %w", vs, err)
+	}
+	if len(resp) > 0 && resp[0] != 0 {
+		return fmt.Errorf("Write_Voice_Setting(0x%04x) status=0x%02x", vs, resp[0])
+	}
+	log.Printf("[HCI] Voice setting set to 0x%04x (codec=%d)", vs, codec)
+	return nil
 }

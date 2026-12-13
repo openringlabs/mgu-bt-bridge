@@ -191,3 +191,44 @@ func TestPWFControllerResetOnFailureRestoresAwake(t *testing.T) {
 		t.Fatalf("expected ResetOnFailure to restore SetParked(false), got %v", got)
 	}
 }
+
+func TestPWFControllerVehicleConditionAndFailOpenCallbacks(t *testing.T) {
+	var states []int
+	failOpenCount := 0
+	radio := &fakeBTPower{}
+	ctrl := newPWFController(PWFConfig{
+		Enabled:      true,
+		MaxParkState: 3,
+		Debounce:     2 * time.Second,
+		OnVehicleCondition: func(state int, _ string) {
+			states = append(states, state)
+		},
+		OnFailOpen: func() {
+			failOpenCount++
+		},
+	}, radio)
+	ctrl.timers = func(d time.Duration, fn func()) stopTimer {
+		return &fakeTimer{fn: fn, delay: d}
+	}
+
+	ctrl.OnState(5, "WOHNEN")
+	ctrl.OnState(7, "PRUEFEN_ANALYSE_DIAGNOSE")
+	ctrl.OnState(15, "INVALID") // ignored
+	ctrl.OnState(2, "PARKEN_BN_IO")
+	ctrl.OnState(8, "FAHRBEREITSCHAFT_HERSTELLEN")
+
+	want := []int{5, 7, 2, 8}
+	if len(states) != len(want) {
+		t.Fatalf("OnVehicleCondition calls = %v, want %v", states, want)
+	}
+	for i := range want {
+		if states[i] != want[i] {
+			t.Fatalf("OnVehicleCondition[%d] = %d, want %d", i, states[i], want[i])
+		}
+	}
+
+	ctrl.ResetOnFailure()
+	if failOpenCount != 1 {
+		t.Fatalf("OnFailOpen count = %d, want 1", failOpenCount)
+	}
+}

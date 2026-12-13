@@ -27,20 +27,57 @@ type HFPHandler struct {
 	callSetup    int
 	callHeld     int
 	lastRing     time.Time
-	lastBtnTime  time.Time
-	now          func() time.Time
-	sendOverride func(cmd string)
+	lastBtnTime     time.Time
+	now             func() time.Time
+	sendOverride    func(cmd string)
+	wbsEnabled       bool
+	selectedCodec    uint8 // 1 = CVSD (default), 2 = mSBC
+	disablePhoneNREC bool
+	OnCodecSelected  func(codec uint8)
 }
 
 func NewHFPHandler(verbose bool, vgs int) *HFPHandler {
 	return &HFPHandler{
-		verbose:      verbose,
-		vgs:          vgs,
-		callIdx:      1,
-		callSetupIdx: 2,
-		callHeldIdx:  7,
-		now:          time.Now,
+		verbose:       verbose,
+		vgs:           vgs,
+		callIdx:       1,
+		callSetupIdx:  2,
+		callHeldIdx:   7,
+		selectedCodec: 1,
+		now:           time.Now,
 	}
+}
+
+// SetWBSEnabled controls whether Wideband Speech (mSBC codec 2) is advertised in AT+BAC.
+func (h *HFPHandler) SetWBSEnabled(on bool) {
+	h.mu.Lock()
+	h.wbsEnabled = on
+	h.mu.Unlock()
+}
+
+// SetDisablePhoneNREC controls whether AT+NREC=0 is sent after SLC so the phone disables duplicate EC/NR.
+func (h *HFPHandler) SetDisablePhoneNREC(off bool) {
+	h.mu.Lock()
+	h.disablePhoneNREC = off
+	h.mu.Unlock()
+}
+
+// SelectedCodec returns the negotiated HFP codec (1=CVSD, 2=mSBC).
+func (h *HFPHandler) SelectedCodec() uint8 {
+	h.mu.Lock()
+	c := h.selectedCodec
+	h.mu.Unlock()
+	if c == 2 {
+		return 2
+	}
+	return 1
+}
+
+func (h *HFPHandler) bacCommandLocked() string {
+	if h.wbsEnabled {
+		return "AT+BAC=1,2\r"
+	}
+	return "AT+BAC=1\r"
 }
 
 func (h *HFPHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
@@ -49,6 +86,7 @@ func (h *HFPHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
 	h.dlci = dlci
 	h.step = 1
 	h.rxBuf = ""
+	h.selectedCodec = 1
 	h.call = 0
 	h.callSetup = 0
 	h.callHeld = 0
@@ -73,6 +111,7 @@ func (h *HFPHandler) OnRFCOMMClose(session *RFCOMMSession, dlci uint8) {
 	if h.session == session && h.dlci == dlci {
 		h.session = nil
 		h.step = 0
+		h.selectedCodec = 1
 		h.call = 0
 		h.callSetup = 0
 		h.callHeld = 0
@@ -126,12 +165,39 @@ func (h *HFPHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byt
 			log.Printf("[HFP <<] %s", line)
 		}
 		if strings.HasPrefix(line, "+BCS:") {
-			codec := strings.TrimSpace(strings.TrimPrefix(line, "+BCS:"))
-			if codec == "" {
-				codec = "1"
+			codecStr := strings.TrimSpace(strings.TrimPrefix(line, "+BCS:"))
+			if codecStr == "" {
+				codecStr = "1"
 			}
-			log.Printf("[HFP] Codec selected (%s) -> AT+BCS=%s", line, codec)
-			h.sendAT("AT+BCS=" + codec + "\r")
+			h.mu.Lock()
+			wbs := h.wbsEnabled
+			cb := h.OnCodecSelected
+			bac := h.bacCommandLocked()
+			switch codecStr {
+			case "2":
+				if !wbs {
+					h.mu.Unlock()
+					log.Printf("[HFP] Rejecting +BCS: 2 (WBS disabled) -> %s", strings.TrimSpace(bac))
+					h.sendAT(bac)
+					continue
+				}
+				h.selectedCodec = 2
+			case "1":
+				h.selectedCodec = 1
+			default:
+				h.mu.Unlock()
+				log.Printf("[HFP] Unsupported codec +BCS: %s -> %s", codecStr, strings.TrimSpace(bac))
+				h.sendAT(bac)
+				continue
+			}
+			sel := h.selectedCodec
+			h.mu.Unlock()
+
+			log.Printf("[HFP] Codec selected (%s -> codec=%d) -> AT+BCS=%s", line, sel, codecStr)
+			if cb != nil {
+				cb(sel)
+			}
+			h.sendAT("AT+BCS=" + codecStr + "\r")
 			continue
 		}
 		if strings.HasPrefix(line, "+CIND:") {
@@ -295,11 +361,13 @@ func (h *HFPHandler) advanceSLC() {
 	h.mu.Lock()
 	h.step++
 	step := h.step
+	bac := h.bacCommandLocked()
+	nrecOff := h.disablePhoneNREC
 	h.mu.Unlock()
 
 	switch step {
 	case 2:
-		h.sendAT("AT+BAC=1\r")
+		h.sendAT(bac)
 	case 3:
 		h.sendAT("AT+CIND=?\r")
 	case 4:
@@ -336,6 +404,16 @@ func (h *HFPHandler) advanceSLC() {
 	case 8:
 		if h.vgs >= 0 && h.vgs <= 15 {
 			h.sendAT(fmt.Sprintf("AT+VGS=%d\r", h.vgs))
+			break
+		}
+		h.mu.Lock()
+		h.step = 9
+		h.mu.Unlock()
+		fallthrough
+	case 9:
+		if nrecOff {
+			log.Printf("[HFP] Disabling phone-side EC/NR (AT+NREC=0) so car ECNR runs without double processing")
+			h.sendAT("AT+NREC=0\r")
 		}
 	}
 }

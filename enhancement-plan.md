@@ -18,8 +18,10 @@
 - **Software diagnostics (downlink clock/buffer stability):**
   - Inspect `journalctl -u mgu-bt-bridge` during extended calls for any `[ALSA-XRUN]` underrun logs or clock drift between USB ISO and SmartX `24 kHz`.
   - Evaluate whether an adaptive playback ring / soft-resampler is needed for multi-minute calls.
-- **Wideband `mSBC` (`16 kHz HD Voice`):**
-  - Advertise `AT+BAC=1,2` in [hfp.go](hfp.go), configure transparent HCI voice (`0x0003`) when `+BCS: 2` is selected, switch Interface `1` dynamically to `alt 5` (`49 B/ms`) or `alt 4` (`33 B/ms`) using discovered descriptor sizes (`2357:0604` exposes up to `alt 5`), and add Go mSBC decode/encode + `16 kHz <-> 24 kHz` FIR resampling.
+- **Wideband `mSBC` (`16 kHz HD Voice`) & Echo/Robotic Playback Fixes — Implemented, pending live MGU verification:**
+  - Implemented `AT+BAC=1,2` negotiation (`hfp.go`, gated by `USBTransport.SupportsWBS()` and `-wbs`), transparent HCI voice `0x0003` + T2 eSCO parameters (`hci.go`), `alt 4` (`33 B/ms`) / `alt 5` (`49 B/ms`) / `alt 3` (`25 B/ms`) SCO ISO selection (`usb.go`), pure-Go `mSBC` codec (`msbc.go`), and `16 kHz <-> 24 kHz` FIR resampling (`dsp.go`, `audio.go`) while preserving `CVSD` (`8 kHz`) fallback on legacy BT 2.0 adapters (`CSR8510`).
+  - Fixed `msbc.go` `DecodeFrame` synthesis filterbank sign/phase (`i+4` cosine index and `-8.0` accumulation sign, verified bit-exact against `ffmpeg` to `0.83 LSB`), added `AT+NREC=0` after HFP SLC (`-hfp-nrec=false` default) so only the car's ECNR runs, and lowered SmartX ALSA playback latency (`PLAY_LATENCY_US=30000`, `PREFILL_FRAMES=144` in `am_alsa_bridge.py`).
+  - **Next check on live MGU:** Confirm clean wideband `mSBC` voice without robotic artifact/echo, and verify `[AUDIO-STATS]` zero XRUNs/drops.
 
 ---
 
@@ -33,6 +35,6 @@
 
 ---
 
-### 3. Verify Post-Park Android Auto Notification Tear-Down
-**Status:** PWF watcher (`pwf_watcher.js` + `pwf.go` + `HCIManager.SetParked`) is implemented and live-verified at startup (`VehicleCondition -> 5 (WOHNEN)` under `-pwf-uid=5000`), while the phone's Android Auto notification still lingered after car switch-off in the initial test.
-- **Next inspection:** Check `journalctl -u mgu-bt-bridge` across a full park cycle to confirm whether `VehicleCondition` transitions cleanly to `3`/`2`/`1` (`STANDFUNKTIONEN` / `PARKEN_BN_IO` / `PARKEN_BN_NIO`) or whether `aapd` Wi-Fi Direct (`172.16.222.97`) holds the AA socket open until KL30B pre-sleep ends.
+### 3. Key/Ignition Gate & Post-Park Android Auto Tear-Down
+**Status:** PWF watcher (`pwf_watcher.js` + `pwf.go` + `HCIManager.SetParked`) is implemented and live-verified at startup (`VehicleCondition -> 5 (WOHNEN)` under `-pwf-uid=5000`), and `-aa-min-pwf=7` (default `7=PAD`/key in car) now holds `AutoConnectLoop` and `AAHandler` `WifiStartRequest` until `VehicleCondition >= 7` (failing open if PWF watcher cannot start).
+- **Next inspection:** Check `journalctl -u mgu-bt-bridge` across a full unlock (`5 WOHNEN` -> AA held) -> ignition (`7+` -> AA starts) -> park cycle (`3`/`2`/`1` -> `SetParked`) to confirm live gating and whether `aapd` Wi-Fi Direct (`172.16.222.97`) releases cleanly.
