@@ -18,10 +18,10 @@
 - **Software diagnostics (downlink clock/buffer stability):**
   - Inspect `journalctl -u mgu-bt-bridge` during extended calls for any `[ALSA-XRUN]` underrun logs or clock drift between USB ISO and SmartX `24 kHz`.
   - Evaluate whether an adaptive playback ring / soft-resampler is needed for multi-minute calls.
-- **Wideband `mSBC` (`16 kHz HD Voice`) & Echo/Robotic Playback Fixes — Implemented, pending live MGU verification:**
+- **Wideband `mSBC` (`16 kHz HD Voice`) & Echo/Robotic Playback Fixes — Live-Verified on MGU (2026-12-13):**
   - Implemented `AT+BAC=1,2` negotiation (`hfp.go`, gated by `USBTransport.SupportsWBS()` and `-wbs`), transparent HCI voice `0x0003` + T2 eSCO parameters (`hci.go`), `alt 4` (`33 B/ms`) / `alt 5` (`49 B/ms`) / `alt 3` (`25 B/ms`) SCO ISO selection (`usb.go`), pure-Go `mSBC` codec (`msbc.go`), and `16 kHz <-> 24 kHz` FIR resampling (`dsp.go`, `audio.go`) while preserving `CVSD` (`8 kHz`) fallback on legacy BT 2.0 adapters (`CSR8510`).
   - Fixed `msbc.go` `DecodeFrame` synthesis filterbank sign/phase (`i+4` cosine index and `-8.0` accumulation sign, verified bit-exact against `ffmpeg` to `0.83 LSB`), added `AT+NREC=0` after HFP SLC (`-hfp-nrec=false` default) so only the car's ECNR runs, and lowered SmartX ALSA playback latency (`PLAY_LATENCY_US=30000`, `PREFILL_FRAMES=144` in `am_alsa_bridge.py`).
-  - **Next check on live MGU:** Confirm clean wideband `mSBC` voice without robotic artifact/echo, and verify `[AUDIO-STATS]` zero XRUNs/drops.
+  - **Live MGU verification (`11d6a44`):** Three consecutive wideband `mSBC` calls (`handle=0x0003`/`0x0004`/`0x0005`, `tx=60, rx=60`, `alt=4 33 B/ms`) delivered clean full-duplex voice with `bad=0`, `resync=0`, `isoErr=0`, `downDrop=0`, `txErr=0`, `txDrop=0`, `micPeak` up to `15927`, and zero `[ALSA-XRUN]`s.
 
 ---
 
@@ -36,5 +36,5 @@
 ---
 
 ### 3. Key/Ignition Gate & Post-Park Android Auto Tear-Down
-**Status:** PWF watcher (`pwf_watcher.js` + `pwf.go` + `HCIManager.SetParked`) is implemented and live-verified at startup (`VehicleCondition -> 5 (WOHNEN)` under `-pwf-uid=5000`), and `-aa-min-pwf=7` (default `7=PAD`/key in car) now holds `AutoConnectLoop` and `AAHandler` `WifiStartRequest` until `VehicleCondition >= 7` (failing open if PWF watcher cannot start).
-- **Next inspection:** Check `journalctl -u mgu-bt-bridge` across a full unlock (`5 WOHNEN` -> AA held) -> ignition (`7+` -> AA starts) -> park cycle (`3`/`2`/`1` -> `SetParked`) to confirm live gating and whether `aapd` Wi-Fi Direct (`172.16.222.97`) releases cleanly.
+**Status:** PWF watcher (`pwf_watcher.js` + `pwf.go` + `HCIManager.SetParked`) is implemented and live-verified (`VehicleCondition` + `Vehicle2.statusKeySearch` under `-pwf-uid=5000`). With `-aa-min-pwf=7` and `-aa-key-gate=true`, AA stays held when `VehicleCondition=5 (WOHNEN)` with the key outside (`0 NICHT_GEFUNDEN` / `1 UNBEKANNT` / `15 UNBEFUELLT`), and starts immediately during `WOHNEN=5` as soon as `statusKeySearchIndoor` reports the key fob inside (`4 GEFUNDEN` / `3 SICHER_IM_INNENRAUM`) or when `VehicleCondition >= 7` (failing open if PWF watcher cannot start).
+- **Next inspection:** Verify AA starts immediately upon sitting inside in `WOHNEN=5` without pressing Start, stays held when walking away, and check whether `aapd` Wi-Fi Direct (`172.16.222.97`) tears down cleanly across `3`/`2`/`1` (`SetParked`).

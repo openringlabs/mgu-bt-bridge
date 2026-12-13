@@ -232,3 +232,37 @@ func TestPWFControllerVehicleConditionAndFailOpenCallbacks(t *testing.T) {
 		t.Fatalf("OnFailOpen count = %d, want 1", failOpenCount)
 	}
 }
+
+func TestParseKEYLineAndAAGateLogic(t *testing.T) {
+	st, nm, ok := parseKEYLine("KEY 4 SCHLUESSEL_IM_INNENRAUM_GEFUNDEN")
+	if !ok || st != 4 || nm != "SCHLUESSEL_IM_INNENRAUM_GEFUNDEN" {
+		t.Fatalf("unexpected parseKEYLine result: ok=%v st=%d nm=%q", ok, st, nm)
+	}
+	if _, _, ok := parseKEYLine("PWF 5 WOHNEN"); ok {
+		t.Fatalf("expected PWF line not to match KEY parser")
+	}
+
+	cases := []struct {
+		pwf, key int
+		gate     bool
+		want     bool
+	}{
+		{3, 3, true, false},   // Parked -> blocked even with stale key=3
+		{5, 0, true, false},   // WOHNEN + key NOT inside -> blocked
+		{5, 1, true, false},   // WOHNEN + key presence unknown (door open) -> blocked
+		{5, 15, true, false},  // WOHNEN + unbefuellt -> blocked
+		{5, 4, true, true},    // WOHNEN + key FOUND inside cabin -> allowed!
+		{5, 3, true, true},    // WOHNEN + key confirmed inside by logic -> allowed!
+		{5, 3, false, false},  // WOHNEN with keyGate disabled -> wait for PWF>=7
+		{7, 0, true, true},    // PAD/ignition -> allowed regardless of key sensor
+		{10, 15, true, true},  // FAHREN -> allowed
+	}
+	for _, tc := range cases {
+		if got := shouldAllowAA(7, tc.gate, tc.pwf, tc.key); got != tc.want {
+			t.Fatalf("shouldAllowAA(7, gate=%v, pwf=%d, key=%d) = %v, want %v", tc.gate, tc.pwf, tc.key, got, tc.want)
+		}
+	}
+	if !shouldAllowAA(0, true, 1, 0) {
+		t.Fatalf("expected minPWF=0 to disable gate completely")
+	}
+}

@@ -123,8 +123,9 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | `-am-source` / `-am-sink` | `291` / `1024` | `eSimCallSource` -> `MediaSink_Front` (`274` = `AndroidAutoVoice`) |
 | `-am-play-dev` / `-am-cap-dev` | `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` | SmartX 24 kHz mono ALSA playback/capture devices |
 | `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF) & steering-wheel Phone button |
-| `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto / auto-connect (`7`=PAD/key in car, `5`=WOHNEN, `0`=disabled) |
-| `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531` + `0xb505` + `0xb508`) |
+| `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto without key sensor (`7`=PAD/ignition, `5`=WOHNEN, `0`=disabled) |
+| `-aa-key-gate` | `true` | Allow Android Auto during `WOHNEN` (`5`) when `Vehicle2.statusKeySearch` confirms key fob inside cabin |
+| `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531`, `0xb519`, `0xb505`, `0xb508`) |
 | `-v` | `false` | Verbose HCI/L2CAP/RFCOMM/HFP/SOME/IP logging |
 
 ---

@@ -21,19 +21,35 @@ type PWFConfig struct {
 	Enabled        bool
 	MaxParkState   int           // 1..3 (PARKEN_BN_NIO=1, PARKEN_BN_IO=2, STANDFUNKTIONEN_KUNDE_NICHT_IM_FZG=3)
 	Debounce       time.Duration // delay before sleeping BT after entering parked state
-	PollInterval   time.Duration // optional getValue fallback poll if getter exists
-	BtnEnabled     bool          // monitor steering-wheel Phone button via SteeringWheelPushButton
-	BtnDebug       bool          // log other steering-wheel / FrontCCU button changes
-	UID            uint32
-	GID            uint32
-	ConfigPath     string
-	SWPBConfigPath string
-	FCCUConfigPath string
-	ScriptDir      string
+	PollInterval       time.Duration // optional getValue fallback poll if getter exists
+	KeyEnabled         bool          // monitor Vehicle2.statusKeySearch indoor key-fob presence
+	BtnEnabled         bool          // monitor steering-wheel Phone button via SteeringWheelPushButton
+	BtnDebug           bool          // log other steering-wheel / FrontCCU button changes
+	UID                uint32
+	GID                uint32
+	ConfigPath         string
+	SWPBConfigPath     string
+	FCCUConfigPath     string
+	ScriptDir          string
 	NodeBin            string
 	OnPhoneButton      func(button, state string)
 	OnVehicleCondition func(state int, name string)
+	OnKeySearch        func(state int, name string)
 	OnFailOpen         func()
+}
+
+func isKeyInsideCabin(keyState int) bool {
+	return keyState == 3 || keyState == 4
+}
+
+func shouldAllowAA(minPWF int, keyGate bool, pwfState int, keyState int) bool {
+	if minPWF <= 0 {
+		return true
+	}
+	if pwfState >= minPWF {
+		return true
+	}
+	return keyGate && pwfState >= 5 && isKeyInsideCabin(keyState)
 }
 
 type btPowerControl interface {
@@ -254,8 +270,8 @@ func preparePWFScripts(cfg PWFConfig) (jsPath, vcPath, swpbPath, fccuPath string
 	return jsPath, vcPath, swpbPath, fccuPath, nil
 }
 
-func parsePWFLine(line string) (state int, name string, ok bool) {
-	if !strings.HasPrefix(line, "PWF ") {
+func parseStateLine(line, prefix string) (state int, name string, ok bool) {
+	if !strings.HasPrefix(line, prefix) {
 		return 0, "", false
 	}
 	fields := strings.Fields(line)
@@ -272,6 +288,14 @@ func parsePWFLine(line string) (state int, name string, ok bool) {
 	return n, name, true
 }
 
+func parsePWFLine(line string) (state int, name string, ok bool) {
+	return parseStateLine(line, "PWF ")
+}
+
+func parseKEYLine(line string) (state int, name string, ok bool) {
+	return parseStateLine(line, "KEY ")
+}
+
 func parseBTNLine(line string) (button, state string, ok bool) {
 	if !strings.HasPrefix(line, "BTN ") {
 		return "", "", false
@@ -284,7 +308,7 @@ func parseBTNLine(line string) (button, state string, ok bool) {
 }
 
 func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, verbose bool) {
-	if !cfg.Enabled && !cfg.BtnEnabled {
+	if !cfg.Enabled && !cfg.BtnEnabled && !cfg.KeyEnabled {
 		return
 	}
 	failOpen := func() {
@@ -320,6 +344,10 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 		if cfg.Enabled {
 			pwfFlag = "1"
 		}
+		keyFlag := "0"
+		if cfg.KeyEnabled {
+			keyFlag = "1"
+		}
 		btnFlag := "0"
 		if cfg.BtnEnabled {
 			btnFlag = "1"
@@ -332,6 +360,7 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 			jsPath,
 			"--pwf", pwfFlag,
 			"--poll", strconv.FormatInt(cfg.PollInterval.Milliseconds(), 10),
+			"--key", keyFlag,
 			"--btn", btnFlag,
 			"--btn-debug", btnDbgFlag,
 		}
@@ -394,6 +423,16 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 				case strings.HasPrefix(line, "READY "):
 					log.Printf("[PWF] Watcher active (uid=%d, maxPark=%d, debounce=%v, %s)",
 						cfg.UID, cfg.MaxParkState, cfg.Debounce, strings.TrimPrefix(line, "READY "))
+				case strings.HasPrefix(line, "KEY_READY "):
+					log.Printf("[KEY] Vehicle2.statusKeySearch watcher active (uid=%d, %s)",
+						cfg.UID, strings.TrimPrefix(line, "KEY_READY "))
+				case strings.HasPrefix(line, "KEY_AVAIL "):
+					if verbose {
+						log.Printf("[KEY] Provider %s", line)
+					}
+				case strings.HasPrefix(line, "KEY_ERR "):
+					log.Printf("[KEY] WARN %s (interior key-fob gate unavailable; using PWF>=%d)",
+						strings.TrimPrefix(line, "KEY_ERR "), cfg.MaxParkState+1)
 				case strings.HasPrefix(line, "BTN_READY "):
 					log.Printf("[BTN] SteeringWheelPushButton watcher active (uid=%d, %s)",
 						cfg.UID, strings.TrimPrefix(line, "BTN_READY "))
@@ -413,7 +452,8 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 					}
 				case strings.HasPrefix(line, "ERR "):
 					log.Printf("[PWF] WARN %s (failing open; Bluetooth stays enabled)", strings.TrimPrefix(line, "ERR "))
-					if !cfg.BtnEnabled {
+					failOpen()
+					if !cfg.BtnEnabled && !cfg.KeyEnabled {
 						fatalErr = true
 						_ = cmd.Process.Kill()
 						loopDone = true
@@ -421,6 +461,11 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 				default:
 					if st, nm, parsed := parsePWFLine(line); parsed {
 						ctrl.OnState(st, nm)
+					} else if kst, knm, parsed := parseKEYLine(line); parsed {
+						log.Printf("[KEY] statusKeySearch -> %d (%s)", kst, knm)
+						if cfg.OnKeySearch != nil {
+							cfg.OnKeySearch(kst, knm)
+						}
 					} else if btn, state, parsed := parseBTNLine(line); parsed {
 						if cfg.OnPhoneButton != nil {
 							cfg.OnPhoneButton(btn, state)

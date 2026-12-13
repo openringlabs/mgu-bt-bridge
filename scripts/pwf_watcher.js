@@ -22,10 +22,27 @@ const someip = require("/usr/lib/someip.node");
 
 const VC_IFACE = "de.bmw.infrastructure.VehicleCondition";
 const VC_FIELD = "VehicleCondition";
+const KEY_IFACE = "de.bmw.infotainment.vehicle.Vehicle2";
+const KEY_FIELD = "statusKeySearch";
 const SWPB_IFACE = "de.bmw.infotainment.controlelements.SteeringWheelPushButton";
 const FCCU_IFACE = "de.bmw.infotainment.controlelements.FrontCCU";
 const CATALOG_PATH = "/etc/oap/someip/someip-interfaces.json";
 const APPMGMT_PATH = "/usr/lib/oap-mainapp/src/AppManagement/AppManagement.js";
+
+const KEY_STATES = {
+  SCHLUESSEL_IM_INNENRAUM_NICHT_GEFUNDEN: 0,
+  SCHLUESSELANWESENHEIT_UNBEKANNT: 1,
+  SCHLUESSEL_NACH_LOGIK_SEHR_WAHRSCHEINLICH_IM_INNENRAUM: 2,
+  SCHLUESSEL_NACH_LOGIK_SICHER_IM_INNENRAUM: 3,
+  SCHLUESSEL_IM_INNENRAUM_GEFUNDEN: 4,
+  FUNKTIONSSCHNITTSTELLE_IST_NICHT_VERFUEGBAR: 13,
+  FUNKTION_MELDET_FEHLER: 14,
+  SIGNAL_UNBEFUELLT: 15,
+};
+const KEY_NAMES = {};
+Object.keys(KEY_STATES).forEach((k) => {
+  KEY_NAMES[KEY_STATES[k]] = k;
+});
 
 const CONDITIONS = {
   PARKEN_BN_NIO: 1,
@@ -48,6 +65,7 @@ function parseArgs(argv) {
     pwf: true,
     config: "",
     pollMs: 3000,
+    key: false,
     btn: false,
     swpbConfig: "",
     fccuConfig: "",
@@ -62,6 +80,8 @@ function parseArgs(argv) {
     } else if (a === "--poll" && i + 1 < argv.length) {
       const v = parseInt(argv[++i], 10);
       if (!isNaN(v) && v >= 0) out.pollMs = v;
+    } else if (a === "--key" && i + 1 < argv.length) {
+      out.key = argv[++i] !== "0";
     } else if (a === "--btn" && i + 1 < argv.length) {
       out.btn = argv[++i] !== "0";
     } else if (a === "--swpb-config" && i + 1 < argv.length) {
@@ -415,11 +435,102 @@ function startButtons(args) {
     });
 }
 
+function parseKeySearch(val) {
+  if (!val || typeof val !== "object") return null;
+  const raw = val.statusKeySearchIndoor;
+  if (raw === undefined || raw === null) return null;
+  const n = typeof raw === "number" ? raw : KEY_STATES[String(raw)];
+  if (typeof n !== "number" || isNaN(n)) return null;
+  return { num: n, name: KEY_NAMES[n] || String(raw) };
+}
+
+function startKeySearch(args) {
+  let loaded;
+  try {
+    loaded = loadConfig(KEY_IFACE, KEY_FIELD, "", { [KEY_FIELD]: "rs" });
+  } catch (err) {
+    emit("KEY_ERR config: " + (err && err.message ? err.message : String(err)));
+    return Promise.resolve();
+  }
+
+  const cfg = loaded.cfg;
+  const fieldCfg = cfg.fields && cfg.fields[KEY_FIELD];
+  const hasGetter = !!(fieldCfg && fieldCfg.getter);
+  const hasEvent = !!(fieldCfg && (fieldCfg.event || fieldCfg.notifier));
+
+  let lastNum = -1;
+  let available = false;
+  let proxy = null;
+
+  function onSample(v) {
+    const k = parseKeySearch(v);
+    if (!k) return;
+    if (k.num !== lastNum) {
+      lastNum = k.num;
+      emit("KEY " + k.num + " " + k.name);
+    }
+  }
+
+  function fetchOnce() {
+    if (!proxy || !hasGetter) return;
+    try {
+      proxy.getValue(KEY_FIELD, 2000).then(onSample).catch(() => {});
+    } catch (e) {
+      // ignore transient getValue errors
+    }
+  }
+
+  return nextTick(() => someip.buildProxy(cfg, "1").then((px) => px.init().then(() => px)))
+    .then((px) => {
+      proxy = px;
+      return nextTick(() => {
+        try {
+          return px.subscribeToAvailability((a) => {
+            const next = !!a;
+            if (next !== available) {
+              available = next;
+              emit("KEY_AVAIL " + (next ? "1" : "0"));
+            }
+            if (next) setImmediate(fetchOnce);
+          });
+        } catch (e) {
+          return null;
+        }
+      })
+        .then(() => (hasEvent ? nextTick(() => px.subscribe({ name: KEY_FIELD, onReceive: onSample })) : null))
+        .then(() => px);
+    })
+    .then((px) => {
+      emit("KEY_READY " + loaded.source + " getter=" + (hasGetter ? "1" : "0"));
+      try {
+        if (px.isAvailable && px.isAvailable() && !available) {
+          available = true;
+          emit("KEY_AVAIL 1");
+          setImmediate(fetchOnce);
+        }
+      } catch (e) {
+        // ignore
+      }
+      if (hasGetter) {
+        const ms = args.pollMs > 0 ? Math.min(args.pollMs, 2000) : 2000;
+        setInterval(() => {
+          if (available) setImmediate(fetchOnce);
+        }, ms);
+      }
+    })
+    .catch((err) => {
+      emit("KEY_ERR " + (err && err.message ? err.message : String(err)));
+    });
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   let p = Promise.resolve();
   if (args.pwf) {
     p = p.then(() => startPWF(args));
+  }
+  if (args.key) {
+    p = p.then(() => startKeySearch(args));
   }
   if (args.btn) {
     p = p.then(() => startButtons(args));

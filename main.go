@@ -50,7 +50,8 @@ func main() {
 	pwfPoll := flag.Duration("pwf-poll", 3*time.Second, "Fallback VehicleCondition poll interval if getter is present")
 	pwfUID := flag.Uint("pwf-uid", 5000, "UID/GID for SOME/IP watcher (5000=HMI allows PWF+Buttons, 12201=oap-mainapp PWF-only)")
 	pwfConfig := flag.String("pwf-config", "", "Optional explicit path to de_bmw_infrastructure_VehicleCondition.json")
-	aaMinPWF := flag.Int("aa-min-pwf", 7, "Minimum VehicleCondition state to start Android Auto / auto-connect (7=PAD/key in car, 5=WOHNEN, 0=disabled)")
+	aaMinPWF := flag.Int("aa-min-pwf", 7, "Minimum VehicleCondition state to start Android Auto without key sensor (7=PAD/ignition, 5=WOHNEN, 0=disabled)")
+	aaKeyGate := flag.Bool("aa-key-gate", true, "Allow Android Auto during WOHNEN (5) when Vehicle2.statusKeySearch confirms key fob inside cabin")
 	btnWatch := flag.Bool("btn-watch", true, "Monitor BMW steering-wheel Phone button over SOME/IP to answer/hangup HFP calls")
 	verbose := flag.Bool("v", false, "Verbose protocol logging")
 	flag.Parse()
@@ -156,12 +157,16 @@ func main() {
 	}
 
 	var onVehicleCondition func(state int, name string)
+	var onKeySearch func(state int, name string)
 	var onPWFFailOpen func()
+	keyGateActive := *pwfWatch && *aaMinPWF > 0 && *aaKeyGate
 	if *pwfWatch && *aaMinPWF > 0 {
 		hci.SetAAAllowed(false)
 		aa.SetAllowed(false)
-		log.Printf("[AA] Key/ignition gate active (VehicleCondition >= %d required to start Android Auto)", *aaMinPWF)
+		log.Printf("[AA] Key/ignition gate active (VehicleCondition >= %d, or WOHNEN>=5 with interior key-fob=%v)", *aaMinPWF, *aaKeyGate)
 		var gateKnown, prevAllowed bool
+		var pwfState, keyState int
+		pwfName, keyName := "UNKNOWN", "UNKNOWN"
 		setAAGate := func(allowed bool, reason string) {
 			hci.SetAAAllowed(allowed)
 			aa.SetAllowed(allowed)
@@ -171,8 +176,17 @@ func main() {
 				log.Printf("[AA] Key/ignition gate -> allowed=%v (%s)", allowed, reason)
 			}
 		}
+		evalGate := func() {
+			allowed := shouldAllowAA(*aaMinPWF, *aaKeyGate, pwfState, keyState)
+			setAAGate(allowed, fmt.Sprintf("PWF=%d %s, Key=%d %s", pwfState, pwfName, keyState, keyName))
+		}
 		onVehicleCondition = func(state int, name string) {
-			setAAGate(state >= *aaMinPWF, fmt.Sprintf("VehicleCondition=%d %s", state, name))
+			pwfState, pwfName = state, name
+			evalGate()
+		}
+		onKeySearch = func(state int, name string) {
+			keyState, keyName = state, name
+			evalGate()
 		}
 		onPWFFailOpen = func() {
 			setAAGate(true, "PWF watcher unavailable; failing open")
@@ -182,12 +196,13 @@ func main() {
 	if *autoConnect {
 		go hci.AutoConnectLoop(stopCh, *autoInterval, *autoWindow)
 	}
-	if *pwfWatch || *btnWatch {
+	if *pwfWatch || *btnWatch || keyGateActive {
 		go StartPWFWatcher(stopCh, PWFConfig{
 			Enabled:            *pwfWatch,
 			MaxParkState:       *pwfMaxPark,
 			Debounce:           *pwfDebounce,
 			PollInterval:       *pwfPoll,
+			KeyEnabled:         keyGateActive,
 			BtnEnabled:         *btnWatch,
 			BtnDebug:           *verbose,
 			UID:                uint32(*pwfUID),
@@ -196,6 +211,7 @@ func main() {
 			ScriptDir:          *scriptDir,
 			NodeBin:            *nodeBin,
 			OnVehicleCondition: onVehicleCondition,
+			OnKeySearch:        onKeySearch,
 			OnFailOpen:         onPWFFailOpen,
 			OnPhoneButton: func(btn, state string) {
 				if btn == "TEL" && state == "DOWN" {
