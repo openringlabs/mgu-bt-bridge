@@ -130,16 +130,21 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 
 ---
 
-## Roadmap & Rollback
+## Rollback
 
-See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
-- Downlink call playback clock/buffer diagnostics & live MGU verification of `16 kHz` wideband `mSBC` (`HD Voice`) support
-- 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
-
-**Uninstall on MGU:**
+To disable and remove the `mgu-bt-bridge` systemd service on the MGU:
 ```sh
 mount -o remount,rw / && systemctl disable --now mgu-bt-bridge && rm -f /etc/systemd/system/mgu-bt-bridge.service && systemctl daemon-reload && mount -o remount,ro /
 ```
+
+---
+
+## Roadmap
+
+See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
+- 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
+- Steering-wheel `TEL` button (`0xb505`) HMI snap-back (`HMIControl` `0xb039`) to return focus to Android Auto if the native Phone popup appears during call handling
+- Per-dongle `link_keys.json` keying (`local BD_ADDR` + `phone BD_ADDR`) and post-park `aapd` Wi-Fi Direct teardown checks across PWF transitions
 
 ---
 
