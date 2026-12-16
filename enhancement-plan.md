@@ -20,6 +20,10 @@
 - Implemented and live-verified `pwf_watcher.js` + `pwf.go` + `HCIManager.SetParked` subscribing to `VehicleCondition` (`0x1531`) and `Vehicle2.statusKeySearch` under `-pwf-uid=5000`.
 - With `-aa-min-pwf=7` and `-aa-key-gate=true`, AA stays held when `VehicleCondition=5 (WOHNEN)` with the key outside (`0 NICHT_GEFUNDEN` / `1 UNBEKANNT` / `15 UNBEFUELLT`), and starts during `WOHNEN=5` as soon as `statusKeySearchIndoor` reports the key fob inside (`4 GEFUNDEN` / `3 SICHER_IM_INNENRAUM`) or when `VehicleCondition >= 7` (failing open if PWF watcher cannot start).
 
+### Steering-Wheel `TEL` Button (`0xb505`) Auto-Snap-Back (`AndroidAutoProjectedManager` `0xfb73`)
+- Live MGU capture showed AA projection uses `HMIContext.currentGraphicalContext.visibleContext = 21844` (`isVideoStreaming = true`), and pressing `TEL` opens the native `MY_CAR` device popup (`visibleContext = 20660`, dropping `isVideoStreaming` to `false`). Direct `HMIControl` (`0xb039`) jump to `21844` bounces back to `20588` while `aapd` has focus released; calling `AndroidAutoProjectedManager.requestProjectedUi({ screen: "MAPS" })` (`0xfb73`, permitted for `uid=5000`) reclaims projection (`20660 -> 20588 -> 21844`).
+- Implemented `-tel-snapback` (default `true`) in `pwf_watcher.js`, `pwf.go`, and `main.go`, live-verified on the MGU (`[HMI] TEL popup (popup+stream_off, ctx=20660) -> requestProjectedUi(MAPS)`).
+
 ---
 
 ## Remaining Enhancements
@@ -34,13 +38,6 @@
 
 ---
 
-### 2. Steering-Wheel `TEL` Button (`0xb505`) HMI Snap-Back (`HMIControl` `0xb039`)
-**Context:** Pressing the steering-wheel `TEL` button (`0xb505`) while projected causes `HmiMain3D` to open the native Phone UI popup over Android Auto.
-- Capture live `HMIContext` / `HMIControl` (`0xb039`) schemas and Android Auto's active `visibleContext` ID on the MGU (`/etc/oap/someip/someip-interfaces.json`).
-- Wire `HMIControl.requestGraphicalContext` snap-back into `pwf_watcher.js` + `main.go` (`-tel-snapback`) when `HandlePhoneButton` triggers `ATA`/`AT+CHUP` during active Android Auto projection.
-
----
-
-### 3. Remaining Live Checks & Per-Dongle Link Keys
+### 2. Remaining Live Checks & Per-Dongle Link Keys
 - **Post-park `aapd` teardown & cabin entry check:** Confirm AA starts immediately upon sitting inside in `WOHNEN=5` without pressing Start, stays held when walking away, and check whether `aapd` Wi-Fi Direct (`172.16.222.97`) tears down cleanly across PWF `3`/`2`/`1` (`SetParked`).
 - **Optional `CSR8510` (`0a12:0001`) re-test & per-dongle link keys:** Live-confirm `SupportsWBS()` auto-fallback to `AT+BAC=1` CVSD on the BT 2.0 dongle after the wideband refactor, and optionally key `link_keys.json` by `(local BD_ADDR, phone BD_ADDR)` if swapping dongles frequently.

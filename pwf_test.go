@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -264,5 +265,46 @@ func TestParseKEYLineAndAAGateLogic(t *testing.T) {
 	}
 	if !shouldAllowAA(0, true, 1, 0) {
 		t.Fatalf("expected minPWF=0 to disable gate completely")
+	}
+}
+
+func TestBuildPWFWatcherArgs(t *testing.T) {
+	got := buildPWFWatcherArgs(PWFConfig{
+		Enabled:      true,
+		PollInterval: 3 * time.Second,
+		KeyEnabled:   true,
+		BtnEnabled:   true,
+		TelSnapback:  true,
+	}, "/tmp/pwf_watcher.js", "/tmp/vc.json", "", "")
+	want := []string{
+		"/tmp/pwf_watcher.js",
+		"--pwf", "1",
+		"--poll", "3000",
+		"--key", "1",
+		"--btn", "1",
+		"--btn-debug", "0",
+		"--tel-snapback", "1",
+		"--config", "/tmp/vc.json",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("buildPWFWatcherArgs = %v, want %v", got, want)
+	}
+
+	// TelSnapback must stay off when BtnEnabled is false.
+	gotDisabled := buildPWFWatcherArgs(PWFConfig{
+		BtnEnabled:  false,
+		TelSnapback: true,
+	}, "/tmp/pwf_watcher.js", "", "", "")
+	wantDisabled := []string{
+		"/tmp/pwf_watcher.js",
+		"--pwf", "0",
+		"--poll", "0",
+		"--key", "0",
+		"--btn", "0",
+		"--btn-debug", "0",
+		"--tel-snapback", "0",
+	}
+	if !reflect.DeepEqual(gotDisabled, wantDisabled) {
+		t.Fatalf("buildPWFWatcherArgs(btn=false) = %v, want %v", gotDisabled, wantDisabled)
 	}
 }

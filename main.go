@@ -53,6 +53,7 @@ func main() {
 	aaMinPWF := flag.Int("aa-min-pwf", 7, "Minimum VehicleCondition state to start Android Auto without key sensor (7=PAD/ignition, 5=WOHNEN, 0=disabled)")
 	aaKeyGate := flag.Bool("aa-key-gate", true, "Allow Android Auto during WOHNEN (5) when Vehicle2.statusKeySearch confirms key fob inside cabin")
 	btnWatch := flag.Bool("btn-watch", true, "Monitor BMW steering-wheel Phone button over SOME/IP to answer/hangup HFP calls")
+	telSnapback := flag.Bool("tel-snapback", true, "Snap back to Android Auto UI after steering-wheel TEL popup")
 	verbose := flag.Bool("v", false, "Verbose protocol logging")
 	flag.Parse()
 
@@ -205,6 +206,7 @@ func main() {
 			KeyEnabled:         keyGateActive,
 			BtnEnabled:         *btnWatch,
 			BtnDebug:           *verbose,
+			TelSnapback:        *btnWatch && *telSnapback,
 			UID:                uint32(*pwfUID),
 			GID:                uint32(*pwfUID),
 			ConfigPath:         *pwfConfig,

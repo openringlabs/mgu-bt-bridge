@@ -25,6 +25,7 @@ type PWFConfig struct {
 	KeyEnabled         bool          // monitor Vehicle2.statusKeySearch indoor key-fob presence
 	BtnEnabled         bool          // monitor steering-wheel Phone button via SteeringWheelPushButton
 	BtnDebug           bool          // log other steering-wheel / FrontCCU button changes
+	TelSnapback        bool          // snap back to AA UI after steering-wheel TEL popup
 	UID                uint32
 	GID                uint32
 	ConfigPath         string
@@ -307,6 +308,35 @@ func parseBTNLine(line string) (button, state string, ok bool) {
 	return fields[1], fields[2], true
 }
 
+func boolFlagArg(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+func buildPWFWatcherArgs(cfg PWFConfig, jsPath, cfgPath, swpbPath, fccuPath string) []string {
+	args := []string{
+		jsPath,
+		"--pwf", boolFlagArg(cfg.Enabled),
+		"--poll", strconv.FormatInt(cfg.PollInterval.Milliseconds(), 10),
+		"--key", boolFlagArg(cfg.KeyEnabled),
+		"--btn", boolFlagArg(cfg.BtnEnabled),
+		"--btn-debug", boolFlagArg(cfg.BtnDebug),
+		"--tel-snapback", boolFlagArg(cfg.BtnEnabled && cfg.TelSnapback),
+	}
+	if cfgPath != "" {
+		args = append(args, "--config", cfgPath)
+	}
+	if swpbPath != "" {
+		args = append(args, "--swpb-config", swpbPath)
+	}
+	if fccuPath != "" {
+		args = append(args, "--fccu-config", fccuPath)
+	}
+	return args
+}
+
 func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, verbose bool) {
 	if !cfg.Enabled && !cfg.BtnEnabled && !cfg.KeyEnabled {
 		return
@@ -340,39 +370,7 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 		default:
 		}
 
-		pwfFlag := "0"
-		if cfg.Enabled {
-			pwfFlag = "1"
-		}
-		keyFlag := "0"
-		if cfg.KeyEnabled {
-			keyFlag = "1"
-		}
-		btnFlag := "0"
-		if cfg.BtnEnabled {
-			btnFlag = "1"
-		}
-		btnDbgFlag := "0"
-		if cfg.BtnDebug {
-			btnDbgFlag = "1"
-		}
-		args := []string{
-			jsPath,
-			"--pwf", pwfFlag,
-			"--poll", strconv.FormatInt(cfg.PollInterval.Milliseconds(), 10),
-			"--key", keyFlag,
-			"--btn", btnFlag,
-			"--btn-debug", btnDbgFlag,
-		}
-		if cfgPath != "" {
-			args = append(args, "--config", cfgPath)
-		}
-		if swpbPath != "" {
-			args = append(args, "--swpb-config", swpbPath)
-		}
-		if fccuPath != "" {
-			args = append(args, "--fccu-config", fccuPath)
-		}
+		args := buildPWFWatcherArgs(cfg, jsPath, cfgPath, swpbPath, fccuPath)
 
 		cmd := exec.Command(cfg.NodeBin, args...)
 		cmd.Env = append(os.Environ(), "HOME=/tmp")
@@ -446,6 +444,12 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 					}
 				case strings.HasPrefix(line, "BTN_ERR "):
 					log.Printf("[BTN] WARN %s (steering-wheel button disabled; PWF/BT unaffected)", strings.TrimPrefix(line, "BTN_ERR "))
+				case strings.HasPrefix(line, "SNAP_READY "):
+					log.Printf("[HMI] TEL snap-back active (uid=%d, %s)", cfg.UID, strings.TrimPrefix(line, "SNAP_READY "))
+				case strings.HasPrefix(line, "SNAP_ERR "):
+					log.Printf("[HMI] WARN %s (TEL snap-back disabled; BT/HFP unaffected)", strings.TrimPrefix(line, "SNAP_ERR "))
+				case strings.HasPrefix(line, "SNAPBACK "):
+					log.Printf("[HMI] %s", strings.TrimPrefix(line, "SNAPBACK "))
 				case strings.HasPrefix(line, "BTNDBG "):
 					if verbose {
 						log.Printf("[BTN-DBG] %s", strings.TrimPrefix(line, "BTNDBG "))

@@ -9,6 +9,9 @@
 //   BTN_READY <configSource>
 //   BTN_AVAIL <0|1>
 //   BTN TEL DOWN|UP
+//   SNAP_READY <configSource>
+//   SNAP_ERR <message>
+//   SNAPBACK <message>
 //   BTNDBG <field> <json>
 //   BTN_ERR <message>
 //   ERR <message>
@@ -26,6 +29,12 @@ const KEY_IFACE = "de.bmw.infotainment.vehicle.Vehicle2";
 const KEY_FIELD = "statusKeySearch";
 const SWPB_IFACE = "de.bmw.infotainment.controlelements.SteeringWheelPushButton";
 const FCCU_IFACE = "de.bmw.infotainment.controlelements.FrontCCU";
+const HMI_CTX_IFACE = "de.bmw.infotainment.hmi.hmicontext.HMIContext";
+const HMI_CTX_INSTANCE = "HMI_CID";
+const AAP_MGR_IFACE = "de.bmw.infotainment.sdi.aap.androidautoprojectedmanager.AndroidAutoProjectedManager";
+const AAP_MGR_INSTANCE = "AndroidAutoProjectedManagerInst1";
+const AA_VISIBLE_CONTEXT = 21844;
+const POPUP_VISIBLE_CONTEXT = 20660;
 const CATALOG_PATH = "/etc/oap/someip/someip-interfaces.json";
 const APPMGMT_PATH = "/usr/lib/oap-mainapp/src/AppManagement/AppManagement.js";
 
@@ -70,6 +79,7 @@ function parseArgs(argv) {
     swpbConfig: "",
     fccuConfig: "",
     btnDebug: false,
+    telSnapback: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -90,45 +100,66 @@ function parseArgs(argv) {
       out.fccuConfig = argv[++i];
     } else if (a === "--btn-debug" && i + 1 < argv.length) {
       out.btnDebug = argv[++i] !== "0";
+    } else if (a === "--tel-snapback" && i + 1 < argv.length) {
+      out.telSnapback = argv[++i] !== "0";
     }
   }
   return out;
 }
 
-function generateFromCatalog(iface, attrMap) {
-  if (!fs.existsSync(CATALOG_PATH)) {
-    throw new Error("missing " + CATALOG_PATH);
+let cachedCatalogDb = null;
+let cachedIfGen = null;
+
+function getCatalogDeps() {
+  if (!cachedCatalogDb) {
+    if (!fs.existsSync(CATALOG_PATH)) {
+      throw new Error("missing " + CATALOG_PATH);
+    }
+    cachedCatalogDb = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8"));
   }
-  const db = JSON.parse(fs.readFileSync(CATALOG_PATH, "utf8"));
+  if (!cachedIfGen) {
+    if (!fs.existsSync(APPMGMT_PATH)) {
+      throw new Error("missing " + APPMGMT_PATH);
+    }
+    const bundleText = fs.readFileSync(APPMGMT_PATH, "utf8");
+    const m = /"someip-interfaces-generator\/IFConfigGenerator(?:\.js)?":(\d+)/.exec(bundleText);
+    const tail = /,\{\},\[\d+\]\)\s*;?\s*$/;
+    if (!m || !tail.test(bundleText)) {
+      throw new Error("IFConfigGenerator not found in " + APPMGMT_PATH);
+    }
+    const bundleReq = new Function("require", "return " + bundleText.replace(tail, ",{},[])"))(require);
+    cachedIfGen = bundleReq(m[1]);
+  }
+  return { db: cachedCatalogDb, ifGen: cachedIfGen };
+}
+
+function generateFromCatalog(iface, attrMap, methodList, instanceName) {
+  const { db, ifGen } = getCatalogDeps();
   const ifaceDef = db && db.interfaces && db.interfaces[iface];
   if (!ifaceDef) {
     throw new Error(iface + " not present in " + CATALOG_PATH);
   }
-  if (!fs.existsSync(APPMGMT_PATH)) {
-    throw new Error("missing " + APPMGMT_PATH);
-  }
-  const bundleText = fs.readFileSync(APPMGMT_PATH, "utf8");
-  const m = /"someip-interfaces-generator\/IFConfigGenerator(?:\.js)?":(\d+)/.exec(bundleText);
-  const tail = /,\{\},\[\d+\]\)\s*;?\s*$/;
-  if (!m || !tail.test(bundleText)) {
-    throw new Error("IFConfigGenerator not found in " + APPMGMT_PATH);
-  }
-  const bundleReq = new Function("require", "return " + bundleText.replace(tail, ",{},[])"))(require);
-  const ifGen = bundleReq(m[1]);
 
   const attrs = {};
-  Object.keys(attrMap).forEach((field) => {
-    const fieldDef = ifaceDef.fields && ifaceDef.fields[field];
-    if (!fieldDef) return;
-    const access = (fieldDef.getter && fieldDef.getter.id ? "r" : "") + (fieldDef.notifier ? "s" : "");
-    if (access) attrs[field] = access;
-  });
-  if (Object.keys(attrs).length === 0) {
-    throw new Error("no matching readable/subscribable fields in " + iface);
+  if (attrMap) {
+    Object.keys(attrMap).forEach((field) => {
+      const fieldDef = ifaceDef.fields && ifaceDef.fields[field];
+      if (!fieldDef) return;
+      const access = (fieldDef.getter && fieldDef.getter.id ? "r" : "") + (fieldDef.notifier ? "s" : "");
+      if (access) attrs[field] = access;
+    });
+  }
+  const methods = Array.isArray(methodList) ? methodList.filter((m) => ifaceDef.methods && ifaceDef.methods[m]) : [];
+  if (Object.keys(attrs).length === 0 && methods.length === 0) {
+    throw new Error("no matching fields/methods in " + iface);
   }
 
   const manifest = { proxies: {}, services: {} };
-  manifest.proxies[iface] = { instances: ["1"], attributes: attrs };
+  const proxySpec = { instances: [instanceName || "1"] };
+  if (Object.keys(attrs).length > 0) proxySpec.attributes = attrs;
+  if (methods.length > 0) proxySpec.methods = methods;
+  manifest.proxies[iface] = proxySpec;
+
   const generated = ifGen.generate(db, manifest);
   if (!generated || !generated[iface]) {
     throw new Error("IFConfigGenerator returned no config for " + iface);
@@ -294,7 +325,118 @@ function startPWF(args) {
     });
 }
 
-function startButtons(args) {
+function createSnapbackController() {
+  let aapPx = null;
+  let aapAvail = false;
+  let aapStream = false;
+  let lastCtx = -1;
+  let lastAAExitMs = 0;
+
+  let armed = false;
+  let sawPopup = false;
+  let snapTimer = null;
+  let fallbackTimer = null;
+
+  function clearTimers() {
+    if (snapTimer) {
+      clearTimeout(snapTimer);
+      snapTimer = null;
+    }
+    if (fallbackTimer) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+  }
+
+  function disarm() {
+    armed = false;
+    sawPopup = false;
+    clearTimers();
+  }
+
+  function isAAInFocus() {
+    return aapStream || lastCtx === AA_VISIBLE_CONTEXT;
+  }
+
+  function fireSnapback(reason) {
+    if (!armed || !aapPx || !aapAvail) {
+      disarm();
+      return;
+    }
+    const ctx = lastCtx;
+    disarm();
+    emit("SNAPBACK TEL popup (" + reason + ", ctx=" + ctx + ") -> requestProjectedUi(MAPS)");
+    setImmediate(() => {
+      aapPx.callMethod("requestProjectedUi", { screen: "MAPS" }).catch((err) => {
+        emit("SNAP_ERR requestProjectedUi: " + (err && err.message ? err.message : String(err)));
+      });
+    });
+  }
+
+  function evaluate() {
+    if (!armed) return;
+    if (lastCtx !== AA_VISIBLE_CONTEXT && lastCtx >= 0) {
+      sawPopup = true;
+    }
+    if (sawPopup && aapStream && lastCtx === AA_VISIBLE_CONTEXT) {
+      disarm();
+      return;
+    }
+    if (lastCtx === POPUP_VISIBLE_CONTEXT && !aapStream && !snapTimer) {
+      // Wait briefly so aapd finishes its NATIVE focus transition before reclaiming UI.
+      snapTimer = setTimeout(() => {
+        snapTimer = null;
+        fireSnapback("popup+stream_off");
+      }, 150);
+    }
+  }
+
+  return {
+    attachAAP(px) {
+      aapPx = px;
+    },
+    setAAPAvail(avail) {
+      aapAvail = !!avail;
+    },
+    onStream(streaming) {
+      const next = !!streaming;
+      if (aapStream && !next) {
+        lastAAExitMs = Date.now();
+      }
+      aapStream = next;
+      evaluate();
+    },
+    onGraphicalContext(ctxVal) {
+      if (!ctxVal || typeof ctxVal.visibleContext !== "number") return;
+      const next = ctxVal.visibleContext;
+      if (lastCtx === AA_VISIBLE_CONTEXT && next !== AA_VISIBLE_CONTEXT) {
+        lastAAExitMs = Date.now();
+      }
+      lastCtx = next;
+      evaluate();
+    },
+    onTelDown() {
+      const recentlyInAA = Date.now() - lastAAExitMs <= 1500;
+      if ((!isAAInFocus() && !recentlyInAA) || !aapPx || !aapAvail) {
+        return;
+      }
+      clearTimers();
+      armed = true;
+      sawPopup = lastCtx !== AA_VISIBLE_CONTEXT && lastCtx >= 0;
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (armed && lastCtx !== AA_VISIBLE_CONTEXT) {
+          fireSnapback("fallback_timeout");
+        } else {
+          disarm();
+        }
+      }, 1100);
+      evaluate();
+    },
+  };
+}
+
+function startButtons(args, snapCtrl) {
   let loaded;
   try {
     loaded = loadConfig(SWPB_IFACE, "statusTelephoneButton", args.swpbConfig, {
@@ -321,6 +463,7 @@ function startButtons(args) {
       if (lastTel !== "DOWN") {
         lastTel = "DOWN";
         emit("BTN TEL DOWN");
+        if (snapCtrl) snapCtrl.onTelDown();
       }
     } else if (raw === 0 || raw === "KEINE_AKTION") {
       if (lastTel === "DOWN") {
@@ -523,8 +666,70 @@ function startKeySearch(args) {
     });
 }
 
+function startTelSnapback(snapCtrl) {
+  let hcCfg;
+  let aapCfg;
+  try {
+    hcCfg = generateFromCatalog(HMI_CTX_IFACE, { currentGraphicalContext: "rs" }, null, HMI_CTX_INSTANCE).cfg;
+    aapCfg = generateFromCatalog(
+      AAP_MGR_IFACE,
+      { isVideoStreaming: "rs" },
+      ["requestProjectedUi"],
+      AAP_MGR_INSTANCE
+    ).cfg;
+  } catch (err) {
+    emit("SNAP_ERR config: " + (err && err.message ? err.message : String(err)));
+    return Promise.resolve();
+  }
+
+  return nextTick(() => someip.buildProxy(hcCfg, HMI_CTX_INSTANCE).then((px) => px.init().then(() => px)))
+    .then((px) =>
+      nextTick(() =>
+        px.subscribe({
+          name: "currentGraphicalContext",
+          onReceive: (v) => snapCtrl.onGraphicalContext(v),
+        })
+      )
+    )
+    .then(() =>
+      nextTick(() => someip.buildProxy(aapCfg, AAP_MGR_INSTANCE).then((px) => px.init().then(() => px)))
+    )
+    .then((px) => {
+      snapCtrl.attachAAP(px);
+      return nextTick(() => {
+        try {
+          return px.subscribeToAvailability((a) => snapCtrl.setAAPAvail(a));
+        } catch (e) {
+          return null;
+        }
+      })
+        .then(() =>
+          nextTick(() =>
+            px.subscribe({
+              name: "isVideoStreaming",
+              onReceive: (v) => snapCtrl.onStream(v),
+            })
+          )
+        )
+        .then(() => {
+          try {
+            if (px.isAvailable && px.isAvailable()) {
+              snapCtrl.setAAPAvail(true);
+            }
+          } catch (e) {
+            // ignore
+          }
+          emit("SNAP_READY catalog");
+        });
+    })
+    .catch((err) => {
+      emit("SNAP_ERR " + (err && err.message ? err.message : String(err)));
+    });
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  const snapCtrl = args.btn && args.telSnapback ? createSnapbackController() : null;
   let p = Promise.resolve();
   if (args.pwf) {
     p = p.then(() => startPWF(args));
@@ -533,7 +738,10 @@ function main() {
     p = p.then(() => startKeySearch(args));
   }
   if (args.btn) {
-    p = p.then(() => startButtons(args));
+    p = p.then(() => startButtons(args, snapCtrl));
+  }
+  if (snapCtrl) {
+    p = p.then(() => startTelSnapback(snapCtrl));
   }
   // Keep event loop alive cleanly until parent stops us via SIGKILL.
   setInterval(() => {}, 60000);

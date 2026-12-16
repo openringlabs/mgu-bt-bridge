@@ -45,7 +45,7 @@ When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding,
   - Connects `AudioManager` (`0xB020`) via `/usr/bin/node` + `/usr/lib/someip.node` (`uid=13006`) using **`eSimCallSource` (`291`) -> `MediaSink_Front` (`1024`)** (`Telephony Supersede`, pauses FM/DAB Radio during calls and leaves `aapd`'s Gemini/Assistant SmartX devices isolated).
   - Bridges `16 kHz` wideband **mSBC** (`+BCS: 2`, transparent `0x0003` HCI voice, [msbc.go](msbc.go) + 23-tap polyphase FIR `dsp.go`) or `8 kHz` **CVSD** (`+BCS: 1` fallback on legacy adapters) <-> `24 kHz` mono `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO`.
 - **BMW SOME/IP Integration** ([pwf.go](pwf.go), [pwf_watcher.js](scripts/pwf_watcher.js), [hfp.go](hfp.go)):
-  - Subscribes as `uid=5000` to `SteeringWheelPushButton` (`0xb505`, `statusTelephoneButton`) to answer incoming calls (`ATA`)—including with in-band ringtone SCO—and hang up active/outgoing calls (`AT+CHUP`).
+  - Subscribes as `uid=5000` to `SteeringWheelPushButton` (`0xb505`, `statusTelephoneButton`) to answer incoming calls (`ATA`)—including with in-band ringtone SCO—and hang up active/outgoing calls (`AT+CHUP`). When `TEL` is pressed during Android Auto projection and `HmiMain3D` briefly opens the native mobile-devices popup (`visibleContext 20660`), reclaims projection via `AndroidAutoProjectedManager.requestProjectedUi` (`0xfb73`).
   - Subscribes to `VehicleCondition` (`0x1531`) to cleanly disconnect active ACL links and disable scan when parked (`PARKEN` / `STANDFUNKTIONEN`), failing open if unavailable.
 
 ---
@@ -123,9 +123,10 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | `-am-source` / `-am-sink` | `291` / `1024` | `eSimCallSource` -> `MediaSink_Front` (`274` = `AndroidAutoVoice`) |
 | `-am-play-dev` / `-am-cap-dev` | `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` | SmartX 24 kHz mono ALSA playback/capture devices |
 | `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF) & steering-wheel Phone button |
+| `-tel-snapback` | `true` | Snap back to Android Auto via `AndroidAutoProjectedManager.requestProjectedUi` after steering-wheel `TEL` opens native popup |
 | `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto without key sensor (`7`=PAD/ignition, `5`=WOHNEN, `0`=disabled) |
 | `-aa-key-gate` | `true` | Allow Android Auto during `WOHNEN` (`5`) when `Vehicle2.statusKeySearch` confirms key fob inside cabin |
-| `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531`, `0xb519`, `0xb505`, `0xb508`) |
+| `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531`, `0xb519`, `0xb505`, `0xb508`, `0xb038`, `0xfb73`) |
 | `-v` | `false` | Verbose HCI/L2CAP/RFCOMM/HFP/SOME/IP logging |
 
 ---
@@ -143,7 +144,6 @@ mount -o remount,rw / && systemctl disable --now mgu-bt-bridge && rm -f /etc/sys
 
 See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
 - 2-phone HFP multipoint with per-device SDP/RFCOMM filtering (so Phone 2 stays Calls-only without triggering AA)
-- Steering-wheel `TEL` button (`0xb505`) HMI snap-back (`HMIControl` `0xb039`) to return focus to Android Auto if the native Phone popup appears during call handling
 - Per-dongle `link_keys.json` keying (`local BD_ADDR` + `phone BD_ADDR`) and post-park `aapd` Wi-Fi Direct teardown checks across PWF transitions
 
 ---
