@@ -1,5 +1,7 @@
 # `mgu-bt-bridge`
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/softchef)
+
 Userspace USB Bluetooth Classic stack (`usbfs`) in Go for **BMW MGU iDrive 7 (`x86_64`)** units (`G20`, `G30`, `G05`, `G06`, `G07`, `G11`, `G12`, `F90`, etc.) with failed internal Bluetooth (`BCM89359` / `wicome` `/dev/ttyS1`), restoring **Wireless Android Auto**, **Full-Duplex Phone Call Audio (HFP SCO <-> BMW `AudioManager` / `SmartX`)**, and **Steering-Wheel Phone Button** support using an inexpensive **CSR8510 (`0a12:0001`, e.g. TP-Link UB400)** or **Realtek RTL8761B / RTL8761BU (`2357:0604` TP-Link UB500/UB5A, `0bda:8771`)** USB Bluetooth dongle.
 
 > [!CAUTION]
@@ -154,6 +156,7 @@ See [enhancement-plan.md](enhancement-plan.md) for active roadmap items:
 
 ---
 
-## Related Projects & License
+## Related Projects, Support & License
 * **[openringlabs/picow-aa-trigger](https://github.com/openringlabs/picow-aa-trigger)** — Lightweight Raspberry Pi Pico W (`RP2040`) Bluetooth Wireless Android Auto trigger firmware (no USB host / call audio routing needed; works with DIY Linux/Raspberry Pi head units or any Wi-Fi Android Auto receiver).
+* **Support:** If `mgu-bt-bridge` saved you an expensive MGU head-unit replacement, you can [buy me a coffee](https://buymeacoffee.com/softchef).
 * **License:** [MIT](LICENSE)
