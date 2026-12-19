@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 )
@@ -180,19 +179,15 @@ func (s *SDPServer) initRecords() {
 	}
 
 	s.records = []sdpRecord{aaRec, hfpRec}
-	log.Printf("[SDP] Registered Android Auto Wireless (Ch 1) and HFP Hands-Free (Ch 2)")
+	logDebugf("[SDP] Registered Android Auto Wireless (Ch 1) and HFP Hands-Free (Ch 2)")
 }
 
 func (s *SDPServer) OnChannelOpen(ch *L2CAPChannel) {
-	if s.verbose {
-		log.Printf("[SDP] L2CAP channel open (handle=0x%04x)", ch.Handle)
-	}
+	logTracef("[SDP] L2CAP channel open (handle=0x%04x)", ch.Handle)
 }
 
 func (s *SDPServer) OnChannelClose(ch *L2CAPChannel) {
-	if s.verbose {
-		log.Printf("[SDP] L2CAP channel closed (handle=0x%04x)", ch.Handle)
-	}
+	logTracef("[SDP] L2CAP channel closed (handle=0x%04x)", ch.Handle)
 }
 
 func parseDESeq(b []byte) (elem []byte, consumed int, ok bool) {
@@ -441,10 +436,8 @@ func (s *SDPServer) OnChannelData(ch *L2CAPChannel, data []byte) {
 			}
 		}
 		fullList := deSeq(matched...)
-		if s.verbose {
-			log.Printf("[SDP] ServiceSearchAttrReq uuids=%d matched=%d bytes=%d off=%d",
-				len(uuids), len(matched), len(fullList), contOff)
-		}
+		logTracef("[SDP] ServiceSearchAttrReq uuids=%d matched=%d bytes=%d off=%d",
+			len(uuids), len(matched), len(fullList), contOff)
 		s.sendAttrChunked(ch, sdpServiceSearchAttributeResp, tid, fullList, contOff, maxAttrBytes)
 
 	case sdpServiceSearchAttributeResp:

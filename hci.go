@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,10 +208,10 @@ func (m *HCIManager) DisconnectAll(reason byte) int {
 	for _, h := range handles {
 		params := []byte{byte(h & 0xff), byte(h >> 8), reason}
 		if err := m.usb.SendCommand(hciDisconnect, params); err != nil {
-			log.Printf("[HCI] WARN Disconnect handle=0x%04x failed: %v", h, err)
+			logWarnf("[HCI] WARN Disconnect handle=0x%04x failed: %v", h, err)
 			continue
 		}
-		log.Printf("[HCI] Sent Disconnect handle=0x%04x reason=0x%02x", h, reason)
+		logTracef("[HCI] Sent Disconnect handle=0x%04x reason=0x%02x", h, reason)
 		sent++
 	}
 	return sent
@@ -233,7 +232,7 @@ func (m *HCIManager) SetParked(parked bool) error {
 			return err
 		}
 		if !prev || n > 0 {
-			log.Printf("[HCI] Radio parked: scan disabled (0x00), disconnected %d ACL link(s)", n)
+			logInfof("[BT] Radio parked (scan off, disconnected %d ACL link(s))", n)
 		}
 		return nil
 	}
@@ -242,7 +241,7 @@ func (m *HCIManager) SetParked(parked bool) error {
 		return err
 	}
 	if prev {
-		log.Printf("[HCI] Radio awake: scan re-enabled (0x03)")
+		logInfof("[BT] Radio awake (scan on)")
 	}
 	m.TriggerAutoConnect()
 	return nil
@@ -266,7 +265,7 @@ func (m *HCIManager) loadLinkKeys() {
 	}
 	_ = json.Unmarshal(data, &m.linkKeys)
 	if len(m.linkKeys) > 0 {
-		log.Printf("[HCI] Loaded %d saved link key(s) from %s", len(m.linkKeys), m.keysPath)
+		logDebugf("[HCI] Loaded %d saved link key(s) from %s", len(m.linkKeys), m.keysPath)
 	}
 }
 
@@ -286,9 +285,9 @@ func (m *HCIManager) saveLinkKey(addr [6]byte, key []byte) {
 		_ = os.MkdirAll(dir, 0755)
 	}
 	if err := os.WriteFile(m.keysPath, data, 0600); err != nil {
-		log.Printf("[HCI] WARN failed to save link key: %v", err)
+		logWarnf("[HCI] WARN failed to save link key: %v", err)
 	} else {
-		log.Printf("[HCI] Saved link key for %s", addrStr)
+		logInfof("[BT] Paired and saved link key for %s", addrStr)
 	}
 }
 
@@ -332,7 +331,7 @@ func (m *HCIManager) cmdSync(opcode uint16, params []byte) ([]byte, error) {
 }
 
 func (m *HCIManager) Init(deviceName string, cod uint32) error {
-	log.Printf("[HCI] Resetting Bluetooth controller...")
+	logDebugf("[HCI] Resetting Bluetooth controller...")
 	if resp, err := m.cmdSync(hciReset, nil); err != nil {
 		return fmt.Errorf("HCI_Reset: %w", err)
 	} else if len(resp) > 0 && resp[0] != 0 {
@@ -341,14 +340,14 @@ func (m *HCIManager) Init(deviceName string, cod uint32) error {
 
 	if resp, err := m.cmdSync(hciReadBDAddr, nil); err == nil && len(resp) >= 7 && resp[0] == 0 {
 		copy(m.localMac[:], resp[1:7])
-		log.Printf("[HCI] Local BD_ADDR: %s", formatBDAddr(m.localMac))
+		logDebugf("[HCI] Local BD_ADDR: %s", formatBDAddr(m.localMac))
 	}
 
 	if resp, err := m.cmdSync(hciReadBufferSize, nil); err == nil && len(resp) >= 8 && resp[0] == 0 {
 		m.aclMTU = binary.LittleEndian.Uint16(resp[1:3])
 		scoMTU := resp[3]
 		aclPkts := binary.LittleEndian.Uint16(resp[4:6])
-		log.Printf("[HCI] Buffer size: ACL MTU=%d (%d pkts), SCO MTU=%d", m.aclMTU, aclPkts, scoMTU)
+		logDebugf("[HCI] Buffer size: ACL MTU=%d (%d pkts), SCO MTU=%d", m.aclMTU, aclPkts, scoMTU)
 	}
 
 	// Enable all standard HCI events
@@ -362,7 +361,7 @@ func (m *HCIManager) Init(deviceName string, cod uint32) error {
 	} else if len(resp) > 0 && resp[0] != 0 {
 		return fmt.Errorf("Write_Class_of_Device status=0x%02x", resp[0])
 	}
-	log.Printf("[HCI] Class of Device set to 0x%06X", cod)
+	logDebugf("[HCI] Class of Device set to 0x%06X", cod)
 
 	// Write Local Name (248 bytes NUL-padded)
 	nameBuf := make([]byte, 248)
@@ -372,7 +371,7 @@ func (m *HCIManager) Init(deviceName string, cod uint32) error {
 	} else if len(resp) > 0 && resp[0] != 0 {
 		return fmt.Errorf("Write_Local_Name status=0x%02x", resp[0])
 	}
-	log.Printf("[HCI] Local Name set to %q", deviceName)
+	logDebugf("[HCI] Local Name set to %q", deviceName)
 
 	// Page timeout 0x2000 (~5.12s)
 	_, _ = m.cmdSync(hciWritePageTimeout, []byte{0x00, 0x20})
@@ -385,16 +384,16 @@ func (m *HCIManager) Init(deviceName string, cod uint32) error {
 
 	// Try SSP (will be rejected on BT 2.0 CSR8510, that's expected)
 	if resp, err := m.cmdSync(hciWriteSimplePairingMode, []byte{0x01}); err == nil && len(resp) > 0 && resp[0] == 0 {
-		log.Printf("[HCI] Secure Simple Pairing enabled")
+		logDebugf("[HCI] Secure Simple Pairing enabled")
 	} else {
-		log.Printf("[HCI] Legacy PIN pairing mode (BT 2.0 controller, PIN=0000)")
+		logDebugf("[HCI] Legacy PIN pairing mode (BT 2.0 controller, PIN=0000)")
 	}
 
 	// Enable Inquiry Scan + Page Scan (0x03)
 	if err := m.SetScanEnable(true, true); err != nil {
 		return err
 	}
-	log.Printf("[HCI] Scan enabled (Discoverable + Connectable)")
+	logDebugf("[HCI] Scan enabled (Discoverable + Connectable)")
 	return nil
 }
 
@@ -420,14 +419,14 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		m.waiterMu.Unlock()
 		if ok {
 			ch <- retParams
-		} else if m.verbose && len(retParams) > 0 && retParams[0] != 0 {
-			log.Printf("[HCI] CmdComplete op=0x%04x status=0x%02x", opcode, retParams[0])
+		} else if len(retParams) > 0 && retParams[0] != 0 {
+			logTracef("[HCI] CmdComplete op=0x%04x status=0x%02x", opcode, retParams[0])
 		}
 
 	case evtCmdStatus:
 		if len(params) >= 4 && params[0] != 0 {
 			opcode := binary.LittleEndian.Uint16(params[2:4])
-			log.Printf("[HCI] CmdStatus ERROR op=0x%04x status=0x%02x", opcode, params[0])
+			logWarnf("[HCI] CmdStatus ERROR op=0x%04x status=0x%02x", opcode, params[0])
 		}
 
 	case evtConnRequest:
@@ -440,7 +439,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		if linkType == 0 || linkType == 2 {
 			codec := m.VoiceCodec()
 			maxLatency, voiceSetting, retxEffort, pktType := syncConnParamsForCodec(codec)
-			log.Printf("[HCI] >>> Incoming SCO/eSCO request from %s (linkType=%d, codec=%d, voice=0x%04x) -> Accepting",
+			logDebugf("[HCI] Incoming SCO/eSCO request from %s (linkType=%d, codec=%d, voice=0x%04x)",
 				formatBDAddr(addr), linkType, codec, voiceSetting)
 			reply := make([]byte, 21)
 			copy(reply[0:6], addr[:])
@@ -453,7 +452,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 			_ = m.usb.SendCommand(hciAcceptSyncConnReq, reply)
 			return
 		}
-		log.Printf("[HCI] >>> Incoming connection request from %s (linkType=%d) -> Accepting", formatBDAddr(addr), linkType)
+		logDebugf("[HCI] Incoming ACL connection request from %s (linkType=%d)", formatBDAddr(addr), linkType)
 		// Role 0x01 = remain peripheral
 		reply := make([]byte, 7)
 		copy(reply[0:6], addr[:])
@@ -484,15 +483,17 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		}
 
 		if status != 0 {
-			if !isOutgoing || m.verbose {
-				log.Printf("[HCI] Connection failed to %s status=0x%02x", formatBDAddr(addr), status)
+			if isOutgoing {
+				logTracef("[HCI] Outgoing page to %s status=0x%02x", formatBDAddr(addr), status)
+			} else {
+				logDebugf("[HCI] Connection failed to %s status=0x%02x", formatBDAddr(addr), status)
 			}
 			return
 		}
 		if linkType != 1 { // only track ACL (linkType=1)
 			return
 		}
-		log.Printf("[HCI] *** ACL link ESTABLISHED with %s (handle=0x%04x, outgoing=%v)", formatBDAddr(addr), handle, isOutgoing)
+		logInfof("[BT] Connected %s (handle=0x%04x, outgoing=%v)", formatBDAddr(addr), handle, isOutgoing)
 		m.connMu.Lock()
 		m.conns[handle] = &ACLConn{Handle: handle, Addr: addr}
 		m.connMu.Unlock()
@@ -526,7 +527,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		aclRemaining := len(m.conns)
 		m.connMu.Unlock()
 		if isSCO {
-			log.Printf("[HCI] --- SCO/eSCO link DISCONNECTED (handle=0x%04x, reason=0x%02x)", handle, reason)
+			logDebugf("[HCI] SCO/eSCO disconnected (handle=0x%04x, reason=0x%02x)", handle, reason)
 			if m.OnSCODisconnected != nil {
 				m.OnSCODisconnected(handle, reason)
 			}
@@ -535,7 +536,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		if aclRemaining == 0 && m.VoiceCodec() != 1 {
 			go func() { _ = m.SetVoiceCodec(1) }()
 		}
-		log.Printf("[HCI] --- ACL link DISCONNECTED (handle=0x%04x, reason=0x%02x)", handle, reason)
+		logInfof("[BT] Disconnected (handle=0x%04x, reason=0x%02x)", handle, reason)
 		if m.OnACLDisconnected != nil {
 			m.OnACLDisconnected(handle, reason)
 		}
@@ -552,13 +553,13 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		rxLen := binary.LittleEndian.Uint16(params[12:14])
 		txLen := binary.LittleEndian.Uint16(params[14:16])
 		if status != 0 {
-			log.Printf("[HCI] SCO/eSCO failed for %s status=0x%02x", formatBDAddr(addr), status)
+			logWarnf("[HCI] SCO/eSCO failed for %s status=0x%02x", formatBDAddr(addr), status)
 			return
 		}
 		m.connMu.Lock()
 		m.scoHandle = handle
 		m.connMu.Unlock()
-		log.Printf("[HCI] *** SCO/eSCO ESTABLISHED with %s (handle=0x%04x, type=%d, tx=%d, rx=%d)",
+		logDebugf("[HCI] SCO/eSCO established with %s (handle=0x%04x, type=%d, tx=%d, rx=%d)",
 			formatBDAddr(addr), handle, linkType, txLen, rxLen)
 		if m.OnSCOConnected != nil {
 			m.OnSCOConnected(handle, txLen, rxLen)
@@ -570,7 +571,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		}
 		var addr [6]byte
 		copy(addr[:], params[0:6])
-		log.Printf("[HCI] PIN code requested for %s -> Replying '0000'", formatBDAddr(addr))
+		logTracef("[HCI] PIN code requested for %s -> replying '0000'", formatBDAddr(addr))
 		reply := make([]byte, 23)
 		copy(reply[0:6], addr[:])
 		reply[6] = 4 // PIN length
@@ -584,13 +585,13 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		var addr [6]byte
 		copy(addr[:], params[0:6])
 		if key, ok := m.getLinkKey(addr); ok {
-			log.Printf("[HCI] Link key requested for %s -> Replying with saved key", formatBDAddr(addr))
+			logTracef("[HCI] Link key requested for %s -> replying with saved key", formatBDAddr(addr))
 			reply := make([]byte, 22)
 			copy(reply[0:6], addr[:])
 			copy(reply[6:22], key)
 			_ = m.usb.SendCommand(hciLinkKeyReqReply, reply)
 		} else {
-			log.Printf("[HCI] Link key requested for %s -> No saved key (negative reply)", formatBDAddr(addr))
+			logDebugf("[HCI] Link key requested for %s -> no saved key (negative reply)", formatBDAddr(addr))
 			_ = m.usb.SendCommand(hciLinkKeyReqNegReply, addr[:])
 		}
 
@@ -621,7 +622,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		}
 		var addr [6]byte
 		copy(addr[:], params[0:6])
-		log.Printf("[HCI] SSP User Confirmation for %s -> Auto-Confirming", formatBDAddr(addr))
+		logDebugf("[HCI] SSP User Confirmation for %s -> auto-confirming", formatBDAddr(addr))
 		_ = m.usb.SendCommand(hciUserConfirmReqReply, addr[:])
 
 	case evtUserPasskeyReq:
@@ -638,7 +639,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		if len(params) >= 3 {
 			status := params[0]
 			handle := binary.LittleEndian.Uint16(params[1:3]) & 0x0fff
-			log.Printf("[HCI] Auth complete handle=0x%04x status=0x%02x", handle, status)
+			logTracef("[HCI] Auth complete handle=0x%04x status=0x%02x", handle, status)
 			if status == 0 {
 				enc := []byte{byte(handle & 0xff), byte(handle >> 8), 0x01}
 				_ = m.usb.SendCommand(hciSetConnEncryption, enc)
@@ -650,7 +651,7 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 			status := params[0]
 			handle := binary.LittleEndian.Uint16(params[1:3]) & 0x0fff
 			encEnabled := params[3]
-			log.Printf("[HCI] Encryption change handle=0x%04x status=0x%02x enabled=%d", handle, status, encEnabled)
+			logTracef("[HCI] Encryption change handle=0x%04x status=0x%02x enabled=%d", handle, status, encEnabled)
 			if status == 0 && encEnabled != 0 && m.OnACLAuthenticated != nil {
 				m.connMu.RLock()
 				c := m.conns[handle]
@@ -665,12 +666,10 @@ func (m *HCIManager) HandleEvent(pkt []byte) {
 		// expected informational events
 	case evtHardwareError:
 		if len(params) >= 1 {
-			log.Printf("[HCI] WARN Hardware error code=0x%02x", params[0])
+			logWarnf("[HCI] WARN Hardware error code=0x%02x", params[0])
 		}
 	default:
-		if m.verbose {
-			log.Printf("[HCI] Event 0x%02x len=%d", evtCode, len(params))
-		}
+		logTracef("[HCI] Event 0x%02x len=%d", evtCode, len(params))
 	}
 }
 
@@ -851,7 +850,7 @@ func (m *HCIManager) AutoConnectLoop(stopCh <-chan struct{}, interval, window ti
 
 		if !deadline.IsZero() && time.Now().After(deadline) {
 			if !windowLogged {
-				log.Printf("[HCI] Auto-connect window (%v) elapsed; staying passively connectable", window)
+				logDebugf("[HCI] Auto-connect window (%v) elapsed; staying passively connectable", window)
 				windowLogged = true
 			}
 			select {
@@ -877,9 +876,7 @@ func (m *HCIManager) AutoConnectLoop(stopCh <-chan struct{}, interval, window ti
 					return
 				default:
 				}
-				if m.verbose {
-					log.Printf("[HCI] Auto-connect paging %s...", formatBDAddr(addr))
-				}
+				logDebugf("[HCI] Auto-connect paging %s...", formatBDAddr(addr))
 				status := m.CreateConnection(addr)
 				if status == 0 {
 					break
@@ -962,6 +959,6 @@ func (m *HCIManager) SetVoiceCodec(codec uint8) error {
 	if len(resp) > 0 && resp[0] != 0 {
 		return fmt.Errorf("Write_Voice_Setting(0x%04x) status=0x%02x", vs, resp[0])
 	}
-	log.Printf("[HCI] Voice setting set to 0x%04x (codec=%d)", vs, codec)
+	logTracef("[HCI] Voice setting set to 0x%04x (codec=%d)", vs, codec)
 	return nil
 }

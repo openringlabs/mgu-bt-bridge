@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,7 +92,7 @@ func (h *HFPHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
 	h.lastRing = time.Time{}
 	h.mu.Unlock()
 
-	log.Printf("[HFP] RFCOMM Channel 2 opened -> Starting AT SLC handshake")
+	logDebugf("[HFP] RFCOMM Channel 2 opened -> starting AT SLC handshake")
 	// Supported features: EC/NR(1) + 3-way(2) + CLI(4) + RemoteVol(16) + ECS(32) + CodecNeg(128) = 183
 	go func(sess *RFCOMMSession, d uint8) {
 		time.Sleep(150 * time.Millisecond)
@@ -118,7 +117,7 @@ func (h *HFPHandler) OnRFCOMMClose(session *RFCOMMSession, dlci uint8) {
 		h.lastRing = time.Time{}
 	}
 	h.mu.Unlock()
-	log.Printf("[HFP] RFCOMM Channel 2 closed")
+	logDebugf("[HFP] RFCOMM Channel 2 closed")
 }
 
 func (h *HFPHandler) sendAT(cmd string) {
@@ -134,9 +133,7 @@ func (h *HFPHandler) sendAT(cmd string) {
 	if sess == nil {
 		return
 	}
-	if h.verbose {
-		log.Printf("[HFP >>] %s", strings.TrimSpace(cmd))
-	}
+	logTracef("[HFP >>] %s", strings.TrimSpace(cmd))
 	sess.SendData(dlci, []byte(cmd))
 }
 
@@ -161,9 +158,7 @@ func (h *HFPHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byt
 	h.mu.Unlock()
 
 	for _, line := range lines {
-		if h.verbose || strings.HasPrefix(line, "+CIEV:") || strings.HasPrefix(line, "+CLIP:") || strings.HasPrefix(line, "+BCS:") || strings.HasPrefix(line, "+VGS:") || strings.HasPrefix(line, "+VGM:") || line == "RING" {
-			log.Printf("[HFP <<] %s", line)
-		}
+		logTracef("[HFP <<] %s", line)
 		if strings.HasPrefix(line, "+BCS:") {
 			codecStr := strings.TrimSpace(strings.TrimPrefix(line, "+BCS:"))
 			if codecStr == "" {
@@ -177,7 +172,7 @@ func (h *HFPHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byt
 			case "2":
 				if !wbs {
 					h.mu.Unlock()
-					log.Printf("[HFP] Rejecting +BCS: 2 (WBS disabled) -> %s", strings.TrimSpace(bac))
+					logDebugf("[HFP] Rejecting +BCS: 2 (WBS disabled) -> %s", strings.TrimSpace(bac))
 					h.sendAT(bac)
 					continue
 				}
@@ -186,14 +181,14 @@ func (h *HFPHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byt
 				h.selectedCodec = 1
 			default:
 				h.mu.Unlock()
-				log.Printf("[HFP] Unsupported codec +BCS: %s -> %s", codecStr, strings.TrimSpace(bac))
+				logWarnf("[HFP] Unsupported codec +BCS: %s -> %s", codecStr, strings.TrimSpace(bac))
 				h.sendAT(bac)
 				continue
 			}
 			sel := h.selectedCodec
 			h.mu.Unlock()
 
-			log.Printf("[HFP] Codec selected (%s -> codec=%d) -> AT+BCS=%s", line, sel, codecStr)
+			logDebugf("[HFP] Codec selected (%s -> codec=%d) -> AT+BCS=%s", line, sel, codecStr)
 			if cb != nil {
 				cb(sel)
 			}
@@ -285,7 +280,7 @@ func (h *HFPHandler) parseCIEV(body string) {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	incomingRing := false
 	switch idx {
 	case h.callIdx:
 		h.call = val
@@ -293,14 +288,20 @@ func (h *HFPHandler) parseCIEV(body string) {
 			h.lastRing = time.Time{}
 		}
 	case h.callSetupIdx:
+		prevSetup := h.callSetup
 		h.callSetup = val
 		if val == 1 {
 			h.lastRing = h.now()
+			incomingRing = prevSetup != 1
 		} else if val == 0 {
 			h.lastRing = time.Time{}
 		}
 	case h.callHeldIdx:
 		h.callHeld = val
+	}
+	h.mu.Unlock()
+	if incomingRing {
+		logInfof("[CALL] Incoming call")
 	}
 }
 
@@ -348,10 +349,10 @@ func (h *HFPHandler) HandlePhoneButton(activeSCO bool) string {
 
 	switch action {
 	case "answer":
-		log.Printf("[HFP] Phone button -> ATA (answer)")
+		logDebugf("[HFP] Phone button -> ATA (answer)")
 		h.Answer()
 	case "hangup":
-		log.Printf("[HFP] Phone button -> AT+CHUP (hangup)")
+		logDebugf("[HFP] Phone button -> AT+CHUP (hangup)")
 		h.Hangup()
 	}
 	return action
@@ -379,7 +380,7 @@ func (h *HFPHandler) advanceSLC() {
 			stalled := (h.session == sess && h.dlci == dlci && h.step == 4)
 			h.mu.Unlock()
 			if stalled {
-				log.Printf("[HFP] No reply to AT+CIND? after 2s -> retrying AT+CIND?")
+				logDebugf("[HFP] No reply to AT+CIND? after 2s -> retrying AT+CIND?")
 				h.sendAT("AT+CIND?\r")
 				time.Sleep(2 * time.Second)
 				h.mu.Lock()
@@ -389,7 +390,7 @@ func (h *HFPHandler) advanceSLC() {
 				}
 				h.mu.Unlock()
 				if stillStalled {
-					log.Printf("[HFP] Still no reply to AT+CIND? -> sending AT+CMER=3,0,0,1")
+					logDebugf("[HFP] Still no reply to AT+CIND? -> sending AT+CMER=3,0,0,1")
 					h.sendAT("AT+CMER=3,0,0,1\r")
 				}
 			}
@@ -399,7 +400,7 @@ func (h *HFPHandler) advanceSLC() {
 	case 6:
 		h.sendAT("AT+CHLD=?\r")
 	case 7:
-		log.Printf("[HFP] *** HANDS-FREE SLC ESTABLISHED! Phone should now launch Android Auto on Ch 1 ***")
+		logDebugf("[HFP] Hands-free SLC established")
 		h.sendAT("AT+CLIP=1\r")
 	case 8:
 		if h.vgs >= 0 && h.vgs <= 15 {
@@ -412,7 +413,7 @@ func (h *HFPHandler) advanceSLC() {
 		fallthrough
 	case 9:
 		if nrecOff {
-			log.Printf("[HFP] Disabling phone-side EC/NR (AT+NREC=0) so car ECNR runs without double processing")
+			logDebugf("[HFP] Disabling phone-side EC/NR (AT+NREC=0)")
 			h.sendAT("AT+NREC=0\r")
 		}
 	}

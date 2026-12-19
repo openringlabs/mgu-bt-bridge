@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	_ "embed"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -124,7 +123,7 @@ func (c *pwfController) OnState(state int, name string) {
 	c.mu.Unlock()
 
 	if prev != state {
-		log.Printf("[PWF] VehicleCondition -> %d (%s)", state, name)
+		logDebugf("[PWF] VehicleCondition -> %d (%s)", state, name)
 	}
 	if c.cfg.OnVehicleCondition != nil {
 		c.cfg.OnVehicleCondition(state, name)
@@ -132,7 +131,7 @@ func (c *pwfController) OnState(state int, name string) {
 
 	if wakeNow {
 		if err := c.radio.SetParked(false); err != nil {
-			log.Printf("[PWF] WARN SetParked(false) failed: %v", err)
+			logWarnf("[PWF] WARN SetParked(false) failed: %v", err)
 		}
 		return
 	}
@@ -168,7 +167,7 @@ func (c *pwfController) tryPark(gen uint64) {
 		if retry < 2*time.Second {
 			retry = 2 * time.Second
 		}
-		log.Printf("[PWF] Parked state (%d/%s) observed, but SCO call is active; retrying in %v", c.lastState, c.lastName, retry)
+		logDebugf("[PWF] Parked state (%d/%s) observed, but SCO call is active; retrying in %v", c.lastState, c.lastName, retry)
 		c.mu.Lock()
 		if c.pendingGen == gen && c.lastState >= 1 && c.lastState <= c.cfg.MaxParkState && !c.parkedApplied {
 			c.parkTimer = c.timers(retry, func() {
@@ -180,7 +179,7 @@ func (c *pwfController) tryPark(gen uint64) {
 	}
 
 	if err := c.radio.SetParked(true); err != nil {
-		log.Printf("[PWF] WARN SetParked(true) failed (leaving BT state unchanged): %v", err)
+		logWarnf("[PWF] WARN SetParked(true) failed (leaving BT state unchanged): %v", err)
 		return
 	}
 
@@ -214,7 +213,7 @@ func (c *pwfController) ResetOnFailure() {
 	c.mu.Unlock()
 	if wasParked {
 		if err := c.radio.SetParked(false); err != nil {
-			log.Printf("[PWF] WARN failed to restore scan on watcher exit: %v", err)
+			logWarnf("[PWF] WARN failed to restore scan on watcher exit: %v", err)
 		}
 	}
 	if c.cfg.OnFailOpen != nil {
@@ -347,14 +346,14 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 		}
 	}
 	if _, err := os.Stat(cfg.NodeBin); err != nil {
-		log.Printf("[PWF] Node binary %s unavailable (%v); skipping SOME/IP watcher (BT stays enabled)", cfg.NodeBin, err)
+		logWarnf("[PWF] Node binary %s unavailable (%v); skipping SOME/IP watcher (BT stays enabled)", cfg.NodeBin, err)
 		failOpen()
 		return
 	}
 
 	jsPath, cfgPath, swpbPath, fccuPath, err := preparePWFScripts(cfg)
 	if err != nil {
-		log.Printf("[PWF] WARN preparing pwf_watcher.js failed (%v); BT stays enabled", err)
+		logWarnf("[PWF] WARN preparing pwf_watcher.js failed (%v); BT stays enabled", err)
 		failOpen()
 		return
 	}
@@ -379,14 +378,14 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
-			log.Printf("[PWF] WARN StdoutPipe failed (%v); BT stays enabled", err)
+			logWarnf("[PWF] WARN StdoutPipe failed (%v); BT stays enabled", err)
 			failOpen()
 			return
 		}
 		cmd.Stderr = os.Stderr
 
 		if err := cmd.Start(); err != nil {
-			log.Printf("[PWF] WARN start pwf_watcher failed (%v); failing open (BT stays enabled)", err)
+			logWarnf("[PWF] WARN start pwf_watcher failed (%v); failing open (BT stays enabled)", err)
 			failOpen()
 			return
 		}
@@ -419,43 +418,35 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 				}
 				switch {
 				case strings.HasPrefix(line, "READY "):
-					log.Printf("[PWF] Watcher active (uid=%d, maxPark=%d, debounce=%v, %s)",
+					logDebugf("[PWF] Watcher active (uid=%d, maxPark=%d, debounce=%v, %s)",
 						cfg.UID, cfg.MaxParkState, cfg.Debounce, strings.TrimPrefix(line, "READY "))
 				case strings.HasPrefix(line, "KEY_READY "):
-					log.Printf("[KEY] Vehicle2.statusKeySearch watcher active (uid=%d, %s)",
+					logDebugf("[KEY] Vehicle2.statusKeySearch watcher active (uid=%d, %s)",
 						cfg.UID, strings.TrimPrefix(line, "KEY_READY "))
 				case strings.HasPrefix(line, "KEY_AVAIL "):
-					if verbose {
-						log.Printf("[KEY] Provider %s", line)
-					}
+					logDebugf("[KEY] Provider %s", line)
 				case strings.HasPrefix(line, "KEY_ERR "):
-					log.Printf("[KEY] WARN %s (interior key-fob gate unavailable; using PWF>=%d)",
+					logWarnf("[KEY] WARN %s (interior key-fob gate unavailable; using PWF>=%d)",
 						strings.TrimPrefix(line, "KEY_ERR "), cfg.MaxParkState+1)
 				case strings.HasPrefix(line, "BTN_READY "):
-					log.Printf("[BTN] SteeringWheelPushButton watcher active (uid=%d, %s)",
+					logDebugf("[BTN] SteeringWheelPushButton watcher active (uid=%d, %s)",
 						cfg.UID, strings.TrimPrefix(line, "BTN_READY "))
 				case strings.HasPrefix(line, "AVAIL "):
-					if verbose {
-						log.Printf("[PWF] Provider %s", line)
-					}
+					logDebugf("[PWF] Provider %s", line)
 				case strings.HasPrefix(line, "BTN_AVAIL "):
-					if verbose {
-						log.Printf("[BTN] Provider %s", line)
-					}
+					logDebugf("[BTN] Provider %s", line)
 				case strings.HasPrefix(line, "BTN_ERR "):
-					log.Printf("[BTN] WARN %s (steering-wheel button disabled; PWF/BT unaffected)", strings.TrimPrefix(line, "BTN_ERR "))
+					logWarnf("[BTN] WARN %s (steering-wheel button disabled; PWF/BT unaffected)", strings.TrimPrefix(line, "BTN_ERR "))
 				case strings.HasPrefix(line, "SNAP_READY "):
-					log.Printf("[HMI] TEL snap-back active (uid=%d, %s)", cfg.UID, strings.TrimPrefix(line, "SNAP_READY "))
+					logDebugf("[HMI] TEL snap-back active (uid=%d, %s)", cfg.UID, strings.TrimPrefix(line, "SNAP_READY "))
 				case strings.HasPrefix(line, "SNAP_ERR "):
-					log.Printf("[HMI] WARN %s (TEL snap-back disabled; BT/HFP unaffected)", strings.TrimPrefix(line, "SNAP_ERR "))
+					logWarnf("[HMI] WARN %s (TEL snap-back disabled; BT/HFP unaffected)", strings.TrimPrefix(line, "SNAP_ERR "))
 				case strings.HasPrefix(line, "SNAPBACK "):
-					log.Printf("[HMI] %s", strings.TrimPrefix(line, "SNAPBACK "))
+					logInfof("[HMI] %s", strings.TrimPrefix(line, "SNAPBACK "))
 				case strings.HasPrefix(line, "BTNDBG "):
-					if verbose {
-						log.Printf("[BTN-DBG] %s", strings.TrimPrefix(line, "BTNDBG "))
-					}
+					logTracef("[BTN-DBG] %s", strings.TrimPrefix(line, "BTNDBG "))
 				case strings.HasPrefix(line, "ERR "):
-					log.Printf("[PWF] WARN %s (failing open; Bluetooth stays enabled)", strings.TrimPrefix(line, "ERR "))
+					logWarnf("[PWF] WARN %s (failing open; Bluetooth stays enabled)", strings.TrimPrefix(line, "ERR "))
 					failOpen()
 					if !cfg.BtnEnabled && !cfg.KeyEnabled {
 						fatalErr = true
@@ -466,7 +457,7 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 					if st, nm, parsed := parsePWFLine(line); parsed {
 						ctrl.OnState(st, nm)
 					} else if kst, knm, parsed := parseKEYLine(line); parsed {
-						log.Printf("[KEY] statusKeySearch -> %d (%s)", kst, knm)
+						logDebugf("[KEY] statusKeySearch -> %d (%s)", kst, knm)
 						if cfg.OnKeySearch != nil {
 							cfg.OnKeySearch(kst, knm)
 						}
@@ -474,8 +465,8 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 						if cfg.OnPhoneButton != nil {
 							cfg.OnPhoneButton(btn, state)
 						}
-					} else if verbose {
-						log.Printf("[PWF] %s", line)
+					} else {
+						logTracef("[PWF] %s", line)
 					}
 				}
 			}
@@ -486,9 +477,9 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 			ctrl.ResetOnFailure()
 			return
 		}
-		log.Printf("[PWF] WARN pwf_watcher exited (%v), attempt %d/%d", waitErr, attempt+1, maxRetries+1)
+		logWarnf("[PWF] WARN pwf_watcher exited (%v), attempt %d/%d", waitErr, attempt+1, maxRetries+1)
 		if attempt >= maxRetries {
-			log.Printf("[PWF] Max watcher restarts exceeded; failing open (Bluetooth stays enabled)")
+			logWarnf("[PWF] Max watcher restarts exceeded; failing open (Bluetooth stays enabled)")
 			ctrl.ResetOnFailure()
 			return
 		}

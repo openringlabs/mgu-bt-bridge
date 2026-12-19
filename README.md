@@ -41,7 +41,7 @@ When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding,
 `mgu-bt-bridge` attaches directly to a **CSR8510** or **Realtek RTL8761B/RTL8761BU** USB dongle via `/dev/bus/usb` (`usbfs`) and implements:
 - **HCI / ACL / Link Keys & Firmware Loader** ([hci.go](hci.go), [rtl.go](rtl.go)): Auto-detects CSR8510 or Realtek controllers (`0x005d`), uploads Realtek epatch firmware (`0xfc6d` / `0xfc20`) in userspace when booting in ROM mode, handles legacy PIN `0000` or SSP pairing + persistent link keys (`link_keys.json`), windowed auto-connect paging, and PWF park disconnect.
 - **L2CAP, SDP & RFCOMM** ([l2cap.go](l2cap.go), [sdp.go](sdp.go), [rfcomm.go](rfcomm.go)): Advertises **HFP Hands-Free (`0x111E`, Ch 2)** and **Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, Ch 1)**.
-- **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct.
+- **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct, dynamically reading `P2PDevice.SsidPostfix`/`Passphrase` from `/var/lib/connman/settings` and `p2p-wlan0-0` MAC from sysfs on each handshake (unless explicitly overridden).
 - **Full-Duplex Call Audio** ([audio.go](audio.go), [usb.go](usb.go), [am_helper.js](scripts/am_helper.js), [am_alsa_bridge.py](scripts/am_alsa_bridge.py)):
   - Claims USB Interface `1` isochronous SCO (`0x83`/`0x03`, auto `alt 2` `17 B/ms` for CVSD; `alt 3`/`4`/`5` up to `49 B/ms` for RTL8761BU eSCO & wideband `mSBC`).
   - Connects `AudioManager` (`0xB020`) via `/usr/bin/node` + `/usr/lib/someip.node` (`uid=13006`) using **`eSimCallSource` (`291`) -> `MediaSink_Front` (`1024`)** (`Telephony Supersede`, pauses FM/DAB Radio during calls and leaves `aapd`'s Gemini/Assistant SmartX devices isolated).
@@ -79,8 +79,8 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 
 ## MGU Deployment
 
-1. **Find your unit's Wi-Fi Direct credentials** on the MGU (e.g., check active `p2p-wlan0-0` MAC / `aapd` Wi-Fi configuration for your SSID, WPA2 passphrase, and 5 GHz BSSID).
-2. **Copy the binary and systemd service** to `/var/opt/mgu-bt-bridge/`:
+1. **Verify or auto-discover Wi-Fi Direct credentials:** By default (`auto`), `mgu-bt-bridge` reads `-name`, `-ssid`, and `-psk` directly from `/var/lib/connman/settings` (`[P2P]`) and `-bssid` from `/sys/class/net/p2p-wlan0-0/address` dynamically on every AA handshake—so passphrase rotations are picked up without editing the service file. (To inspect them manually on the MGU, check `cat /var/lib/connman/settings` and `ip link show p2p-wlan0-0`.)
+2. **Copy the binary** to `/var/opt/mgu-bt-bridge/`:
    ```sh
    scp mgu-bt-bridge root@<MGU_IP>:/var/opt/mgu-bt-bridge/mgu-bt-bridge
    ```
@@ -88,9 +88,9 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
    ```sh
    scp rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat root@<MGU_IP>:/var/opt/mgu-bt-bridge/
    ```
-3. **Configure [mgu-bt-bridge.service](mgu-bt-bridge.service)** with your own vehicle flags:
+3. **Use [mgu-bt-bridge.service](mgu-bt-bridge.service)** as-is (or pass explicit `-name`, `-ssid`, `-psk`, `-bssid` flags to override auto-discovery, and add `-v` only when debugging):
    ```ini
-   ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge -v -name "BMW XXXXX" -ssid "DIRECT-BMW XXXXX" -psk "YOUR_PSK" -bssid "AA:BB:CC:DD:EE:FF"
+   ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge
    ```
 4. **Install and enable the service** (mounts `/` read-write briefly to install the unit file, then remounts read-only):
    ```sh
@@ -114,8 +114,8 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | :--- | :--- | :--- |
 | `-vid` / `-pid` | `auto` / `auto` | USB VID/PID hex, or `auto` for CSR8510 / Realtek RTL8761B(U) |
 | `-rtl-fw` / `-rtl-cfg` | empty (auto-search) | Optional explicit path to Realtek epatch firmware & config TLV |
-| `-name` | `BMW MGU` | Bluetooth Classic advertised device name |
-| `-ssid` / `-psk` / `-bssid` | `DIRECT-BMW-MGU` / empty | Vehicle Wi-Fi Direct AP credentials handed to Android Auto |
+| `-name` | `auto` | Bluetooth Classic advertised device name (`auto` reads `P2PDevice.PeerName` from `/var/lib/connman/settings`, fallback `BMW MGU`) |
+| `-ssid` / `-psk` / `-bssid` | `auto` | Vehicle Wi-Fi Direct AP credentials handed to Android Auto (`auto` reads `/var/lib/connman/settings` + `p2p-wlan0-0` dynamically on each handshake) |
 | `-ip` / `-port` | `172.16.222.97` / `7612` | MGU `aapd` listening endpoint |
 | `-keys` | `/var/opt/mgu-bt-bridge/link_keys.json` | Persistent Bluetooth link key store |
 | `-sco-audio` | `true` | Bridge HFP SCO calls to MGU `AudioManager` / `SmartX` |
@@ -129,7 +129,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto without key sensor (`7`=PAD/ignition, `5`=WOHNEN, `0`=disabled) |
 | `-aa-key-gate` | `true` | Allow Android Auto during `WOHNEN` (`5`) when `Vehicle2.statusKeySearch` confirms key fob inside cabin |
 | `-pwf-uid` | `5000` | UID/GID for SOME/IP watcher (`5000` permits `0x1531`, `0xb519`, `0xb505`, `0xb508`, `0xb038`, `0xfb73`) |
-| `-v` | `false` | Verbose HCI/L2CAP/RFCOMM/HFP/SOME/IP logging |
+| `-log-level` / `-v` | `info` / `false` | Log verbosity: `error`, `warn`, `info` (major lifecycle events only), `debug` (state/stats/init), `trace` (raw TX/RX/hex/AT); `-v` is shorthand for `-log-level=debug` |
 
 ---
 

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,6 +70,30 @@ type AudioBridge struct {
 	alsaRd      uint64
 	txPkts      uint64
 	micPeak     int32
+	maxMicPeak  int32
+	callStart   time.Time
+}
+
+func codecLabel(codec uint8) string {
+	if codec == 2 {
+		return "mSBC 16kHz"
+	}
+	return "CVSD 8kHz"
+}
+
+func pipeALSAStderr(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "XRUN") || strings.Contains(line, "Error") || strings.Contains(line, "Traceback") {
+			logWarnf("[AUDIO] %s", line)
+		} else {
+			logDebugf("[AUDIO] %s", line)
+		}
+	}
 }
 
 func NewAudioBridge(cfg AudioConfig, usb *USBTransport) *AudioBridge {
@@ -155,7 +178,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 
 	jsPath, pyPath, err := b.ensureScripts()
 	if err != nil {
-		log.Printf("[AUDIO] ERR writing helper scripts: %v", err)
+		logErrorf("[AUDIO] ERR writing helper scripts: %v", err)
 		return
 	}
 
@@ -172,7 +195,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 	// 1. Connect AudioManager route via one-shot SOME/IP call as uid=13006 (cia_13006)
 	connLine, err := b.runAMHelper(jsPath, "connect", strconv.Itoa(int(b.cfg.SourceID)), strconv.Itoa(int(b.cfg.SinkID)))
 	if err != nil || (!strings.Contains(connLine, "E_OK") && !strings.Contains(connLine, "E_ALREADY_EXISTS")) {
-		log.Printf("[AUDIO] ERR AudioManager connect(%d,%d): %v (%s)", b.cfg.SourceID, b.cfg.SinkID, err, connLine)
+		logErrorf("[AUDIO] ERR AudioManager connect(%d,%d): %v (%s)", b.cfg.SourceID, b.cfg.SinkID, err, connLine)
 		return
 	}
 	amConnID := 0
@@ -181,12 +204,12 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 			amConnID = id
 		}
 	}
-	log.Printf("[AUDIO] AudioManager connected (%s)", connLine)
+	logDebugf("[AUDIO] AudioManager connected (%s)", connLine)
 
 	amMicConnID := 0
 	if b.cfg.CapSourceID > 0 && b.cfg.CapSinkID > 0 {
 		micLine, merr := b.runAMHelper(jsPath, "connect", strconv.Itoa(int(b.cfg.CapSourceID)), strconv.Itoa(int(b.cfg.CapSinkID)))
-		log.Printf("[AUDIO] AudioManager mic route(%d,%d): %s err=%v", b.cfg.CapSourceID, b.cfg.CapSinkID, micLine, merr)
+		logDebugf("[AUDIO] AudioManager mic route(%d,%d): %s err=%v", b.cfg.CapSourceID, b.cfg.CapSinkID, micLine, merr)
 		if merr == nil && strings.Contains(micLine, "E_OK") {
 			if fields := strings.Fields(micLine); len(fields) >= 2 {
 				if id, perr := strconv.Atoi(fields[1]); perr == nil {
@@ -229,11 +252,13 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 	b.alsaRd = 0
 	b.txPkts = 0
 	b.micPeak = 0
+	b.maxMicPeak = 0
+	b.callStart = time.Now()
 	b.mu.Unlock()
 
 	scoSess, err := b.usb.StartSCOForCodec(int(txPktLen), codec, b.cfg.SCOAlt, b.onSCOISOData)
 	if err != nil {
-		log.Printf("[AUDIO] ERR StartSCO: %v", err)
+		logErrorf("[AUDIO] ERR StartSCO: %v", err)
 		b.StopCall()
 		return
 	}
@@ -257,23 +282,29 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 	alsaCmd := exec.Command(b.cfg.PythonBin, pyPath, b.cfg.PlayDev, b.cfg.CapDev)
 	alsaStdin, err := alsaCmd.StdinPipe()
 	if err != nil {
-		log.Printf("[AUDIO] ERR alsaStdin: %v", err)
+		logErrorf("[AUDIO] ERR alsaStdin: %v", err)
 		b.StopCall()
 		return
 	}
 	alsaStdout, err := alsaCmd.StdoutPipe()
 	if err != nil {
-		log.Printf("[AUDIO] ERR alsaStdout: %v", err)
+		logErrorf("[AUDIO] ERR alsaStdout: %v", err)
 		_ = alsaStdin.Close()
 		b.StopCall()
 		return
 	}
-	alsaCmd.Stderr = os.Stderr
+	alsaStderr, err := alsaCmd.StderrPipe()
+	if err != nil {
+		alsaCmd.Stderr = os.Stderr
+	}
 	if err := alsaCmd.Start(); err != nil {
-		log.Printf("[AUDIO] ERR starting am_alsa_bridge: %v", err)
+		logErrorf("[AUDIO] ERR starting am_alsa_bridge: %v", err)
 		_ = alsaStdin.Close()
 		b.StopCall()
 		return
+	}
+	if alsaStderr != nil {
+		go pipeALSAStderr(alsaStderr)
 	}
 
 	b.mu.Lock()
@@ -291,7 +322,7 @@ func (b *AudioBridge) StartCall(handle uint16, txPktLen uint16, codec uint8) {
 	go b.downlinkLoop(alsaStdin, downCh, stopCh)
 	go b.uplinkLoop(alsaStdout, stopCh, scoSess, handle, int(txPktLen), codec)
 	go b.statsLoop(stopCh, scoSess)
-	log.Printf("[AUDIO] *** FULL-DUPLEX CALL AUDIO ACTIVE (handle=0x%04x, codec=%d, tx=%d, alt=%d) ***", handle, codec, txPktLen, scoSess.alt)
+	logInfof("[CALL] Started (handle=0x%04x, codec=%s, tx=%dB, alt=%d)", handle, codecLabel(codec), txPktLen, scoSess.alt)
 }
 
 func (b *AudioBridge) downlinkLoop(alsaStdin io.WriteCloser, downCh <-chan []byte, stopCh <-chan struct{}) {
@@ -327,7 +358,7 @@ func (b *AudioBridge) statsLoop(stopCh <-chan struct{}, sco *SCOSession) {
 			b.mu.Lock()
 			peak := b.micPeak
 			b.micPeak = 0
-			log.Printf("[AUDIO-STATS] rxURBs=%d isoZero=%d isoErr=%d rxBytes=%d rxPkts=%d bad=%d resync=%d alsaWr=%d downDrop=%d alsaRd=%d micPeak=%d txPkts=%d txURBs=%d txErr=%d txDrop=%d",
+			logDebugf("[AUDIO-STATS] rxURBs=%d isoZero=%d isoErr=%d rxBytes=%d rxPkts=%d bad=%d resync=%d alsaWr=%d downDrop=%d alsaRd=%d micPeak=%d txPkts=%d txURBs=%d txErr=%d txDrop=%d",
 				sco.rxURBs, sco.rxISOZero, sco.rxISOErrs, b.rxBytes, b.rxPkts, b.rxBad, b.rxResyncs, b.alsaWr, b.downDrops, b.alsaRd, peak, b.txPkts, sco.txURBs, sco.txISOErrs, sco.txDrops)
 			b.mu.Unlock()
 		}
@@ -473,6 +504,9 @@ func (b *AudioBridge) uplinkLoop(micOut io.ReadCloser, stopCh <-chan struct{}, s
 		if chunkPeak > b.micPeak {
 			b.micPeak = chunkPeak
 		}
+		if chunkPeak > b.maxMicPeak {
+			b.maxMicPeak = chunkPeak
+		}
 		b.mu.Unlock()
 
 		if codec == 2 {
@@ -556,6 +590,13 @@ func (b *AudioBridge) StopCall() {
 	amMicConnID := b.amMicConnID
 	b.amConnID = 0
 	b.amMicConnID = 0
+	codec := b.codec
+	rxPkts := b.rxPkts
+	txPkts := b.txPkts
+	rxBad := b.rxBad
+	rxResyncs := b.rxResyncs
+	maxPeak := b.maxMicPeak
+	dur := time.Since(b.callStart).Round(time.Second)
 	b.mu.Unlock()
 
 	if scoSess != nil {
@@ -572,15 +613,16 @@ func (b *AudioBridge) StopCall() {
 		if err == nil {
 			if amMicConnID > 0 {
 				res, derr := b.runAMHelper(jsPath, "disconnect", strconv.Itoa(amMicConnID))
-				log.Printf("[AUDIO] AudioManager mic disconnect(%d): %s err=%v", amMicConnID, res, derr)
+				logDebugf("[AUDIO] AudioManager mic disconnect(%d): %s err=%v", amMicConnID, res, derr)
 			}
 			if amConnID > 0 {
 				res, derr := b.runAMHelper(jsPath, "disconnect", strconv.Itoa(amConnID))
-				log.Printf("[AUDIO] AudioManager disconnect(%d): %s err=%v", amConnID, res, derr)
+				logDebugf("[AUDIO] AudioManager disconnect(%d): %s err=%v", amConnID, res, derr)
 			}
 		}
 	}
-	log.Printf("[AUDIO] Call audio stopped; AudioManager restored")
+	logInfof("[CALL] Ended (duration=%s, codec=%s, rxPkts=%d, txPkts=%d, bad=%d, resync=%d, micPeak=%d)",
+		dur, codecLabel(codec), rxPkts, txPkts, rxBad, rxResyncs, maxPeak)
 }
 
 func stopSubprocess(cmd *exec.Cmd, waitTimeout time.Duration) {

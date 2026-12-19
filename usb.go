@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -274,9 +273,9 @@ func OpenUSBTransport(vid, pid string) (*USBTransport, error) {
 	}
 	if len(m.scoAltSizes) > 0 {
 		if mps, ok := m.scoAltSizes[2]; ok {
-			log.Printf("[USB] Interface 1 SCO alt=2 wMaxPacketSize=%d", mps)
+			logDebugf("[USB] Interface 1 SCO alt=2 wMaxPacketSize=%d", mps)
 		} else {
-			log.Printf("[USB] Warning: Interface 1 alt=2 not advertised in descriptors (alts=%v)", m.scoAltSizes)
+			logWarnf("[USB] Warning: Interface 1 alt=2 not advertised in descriptors (alts=%v)", m.scoAltSizes)
 		}
 	}
 	return &USBTransport{
@@ -352,7 +351,7 @@ func (u *USBTransport) ReadEvents(stopCh <-chan struct{}, onEvent func([]byte), 
 			if isTimeoutErr(err) {
 				continue
 			}
-			log.Printf("[USB] EVT read error: %v", err)
+			logErrorf("[USB] EVT read error: %v", err)
 			if onErr != nil {
 				onErr(err)
 			}
@@ -395,7 +394,7 @@ func (u *USBTransport) ReadACL(stopCh <-chan struct{}, onACL func([]byte), onErr
 			if isTimeoutErr(err) {
 				continue
 			}
-			log.Printf("[USB] ACL read error: %v", err)
+			logErrorf("[USB] ACL read error: %v", err)
 			if onErr != nil {
 				onErr(err)
 			}
@@ -573,7 +572,7 @@ func (u *USBTransport) StartSCOForCodec(txPktLen int, codec uint8, forcedAlt uin
 	}
 
 	go s.reapLoop()
-	log.Printf("[USB-SCO] Interface 1 altsetting=%d active (0x83/0x03 ISO %dB/ms)", alt, pktSize)
+	logDebugf("[USB-SCO] Interface 1 altsetting=%d active (0x83/0x03 ISO %dB/ms)", alt, pktSize)
 	return s, nil
 }
 
@@ -623,7 +622,9 @@ func (s *SCOSession) reapLoop() {
 				time.Sleep(500 * time.Microsecond)
 				continue
 			}
-			log.Printf("[USB-SCO] ReapURB error: %v", err)
+			if !s.isClosed() {
+				logWarnf("[USB-SCO] ReapURB error: %v", err)
+			}
 			return
 		}
 		if reapedPtr == nil {
@@ -648,7 +649,7 @@ func (s *SCOSession) reapLoop() {
 				if end <= len(sl.buf) {
 					if !s.loggedRX {
 						s.loggedRX = true
-						log.Printf("[USB-SCO] First RX ISO frame len=%d hex=%x", d.actualLength, sl.buf[off:end])
+						logTracef("[USB-SCO] First RX ISO frame len=%d hex=%x", d.actualLength, sl.buf[off:end])
 					}
 					if s.onData != nil {
 						pkt := make([]byte, d.actualLength)
@@ -667,18 +668,18 @@ func (s *SCOSession) reapLoop() {
 			s.txURBs++
 			if urb.status != 0 {
 				s.txISOErrs++
-				if !s.loggedTXErr {
+				if !s.loggedTXErr && !s.isClosed() {
 					s.loggedTXErr = true
-					log.Printf("[USB-SCO] TX URB error status=%d", urb.status)
+					logWarnf("[USB-SCO] TX URB error status=%d", urb.status)
 				}
 			} else {
 				for i := 0; i < int(urb.numberOfPackets); i++ {
 					d := urb.isoFrameDesc[i]
 					if d.status != 0 {
 						s.txISOErrs++
-						if !s.loggedTXErr {
+						if !s.loggedTXErr && !s.isClosed() {
 							s.loggedTXErr = true
-							log.Printf("[USB-SCO] TX ISO frame[%d] error status=%d len=%d actual=%d",
+							logWarnf("[USB-SCO] TX ISO frame[%d] error status=%d len=%d actual=%d",
 								i, d.status, d.length, d.actualLength)
 						}
 						break
@@ -727,7 +728,7 @@ func (s *SCOSession) WriteSCO(pkt []byte) {
 		if preview > 18 {
 			preview = 18
 		}
-		log.Printf("[USB-SCO] First TX ISO pkt len=%d nPkts=%d alt=%d mps=%d hex=%x",
+		logTracef("[USB-SCO] First TX ISO pkt len=%d nPkts=%d alt=%d mps=%d hex=%x",
 			len(pkt), nPkts, s.alt, s.pktSize, pkt[:preview])
 	}
 	u := sl.urb
@@ -751,15 +752,22 @@ func (s *SCOSession) WriteSCO(pkt []byte) {
 	}
 	if _, err := ioctl(s.fd, usbdevfsSubmitURB, unsafe.Pointer(u)); err != nil {
 		s.txISOErrs++
-		if !s.loggedTXErr {
+		if !s.loggedTXErr && !s.isClosed() {
 			s.loggedTXErr = true
-			log.Printf("[USB-SCO] TX URB submit error: %v", err)
+			logWarnf("[USB-SCO] TX URB submit error: %v", err)
 		}
 		select {
 		case s.freeOut <- sl:
 		default:
 		}
 	}
+}
+
+func (s *SCOSession) isClosed() bool {
+	s.closeMu.Lock()
+	closed := s.closed
+	s.closeMu.Unlock()
+	return closed
 }
 
 func (s *SCOSession) Close() {
@@ -779,5 +787,5 @@ func (s *SCOSession) Close() {
 	iface := uint32(1)
 	_, _ = ioctl(s.fd, usbdevfsReleaseInterface, unsafe.Pointer(&iface))
 	_ = syscall.Munmap(s.mmapMem)
-	log.Printf("[USB-SCO] Interface 1 released")
+	logDebugf("[USB-SCO] Interface 1 released")
 }

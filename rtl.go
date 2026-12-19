@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -245,25 +244,25 @@ func EnsureRealtekFirmware(hci *HCIManager, fwFlag, cfgFlag string) error {
 	if err != nil {
 		return fmt.Errorf("read local version: %w", err)
 	}
-	log.Printf("[HCI] Controller version: hciVer=%d hciRev=0x%04x lmpVer=%d mfg=0x%04x lmpSubver=0x%04x",
+	logDebugf("[HCI] Controller version: hciVer=%d hciRev=0x%04x lmpVer=%d mfg=0x%04x lmpSubver=0x%04x",
 		ver.HCIVer, ver.HCIRev, ver.LMPVer, ver.Manufacturer, ver.LMPSubver)
 
 	if ver.Manufacturer != mfgRealtek {
 		return nil
 	}
 	if ver.LMPSubver != rtlROMLMP8761A {
-		log.Printf("[RTL] Realtek controller already patched (lmpSubver=0x%04x); skipping firmware upload", ver.LMPSubver)
+		logDebugf("[RTL] Realtek controller already patched (lmpSubver=0x%04x); skipping firmware upload", ver.LMPSubver)
 		return nil
 	}
 	if ver.HCIRev != 0x000b {
-		log.Printf("[RTL] Warning: unexpected RTL8761 hciRev=0x%04x (expected 0x000b for RTL8761B/BU)", ver.HCIRev)
+		logWarnf("[RTL] Warning: unexpected RTL8761 hciRev=0x%04x (expected 0x000b for RTL8761B/BU)", ver.HCIRev)
 	}
 
 	romVer, err := hci.ReadRealtekROMVersion()
 	if err != nil {
 		return err
 	}
-	log.Printf("[RTL] ROM version=%d (chip_id=%d)", romVer, romVer+1)
+	logDebugf("[RTL] ROM version=%d (chip_id=%d)", romVer, romVer+1)
 
 	fwPath, cfgPath, err := resolveRealtekFiles(fwFlag, cfgFlag)
 	if err != nil {
@@ -286,9 +285,9 @@ func EnsureRealtekFirmware(hci *HCIManager, fwFlag, cfgFlag string) error {
 		return fmt.Errorf("parse %s: %w", fwPath, err)
 	}
 	if projectID != 0xff && projectID != 14 {
-		log.Printf("[RTL] Warning: epatch project_id=%d (RTL8761B/BU expects 14)", projectID)
+		logWarnf("[RTL] Warning: epatch project_id=%d (RTL8761B/BU expects 14)", projectID)
 	}
-	log.Printf("[RTL] Uploading %s (fw_ver=0x%08x, project_id=%d, cfg=%d B, total=%d B)",
+	logDebugf("[RTL] Uploading %s (fw_ver=0x%08x, project_id=%d, cfg=%d B, total=%d B)",
 		filepath.Base(fwPath), fwVersion, projectID, len(cfgRaw), len(payload))
 
 	frags := buildRealtekFragments(payload)
@@ -313,7 +312,7 @@ func EnsureRealtekFirmware(hci *HCIManager, fwFlag, cfgFlag string) error {
 	if err != nil {
 		return fmt.Errorf("post-firmware ReadLocalVersion: %w", err)
 	}
-	log.Printf("[RTL] Firmware active: lmpSubver 0x%04x -> 0x%04x (hciRev=0x%04x, %d fragments)",
+	logDebugf("[RTL] Firmware active: lmpSubver 0x%04x -> 0x%04x (hciRev=0x%04x, %d fragments)",
 		ver.LMPSubver, after.LMPSubver, after.HCIRev, len(frags))
 	return nil
 }

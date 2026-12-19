@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 )
@@ -168,9 +167,7 @@ func (l *L2CAPManager) HandlePDU(handle uint16, cid uint16, payload []byte) {
 	l.mu.RUnlock()
 
 	if !ok || h == nil {
-		if l.verbose {
-			log.Printf("[L2CAP] Data for unknown local CID=0x%04x len=%d", cid, len(payload))
-		}
+		logTracef("[L2CAP] Data for unknown local CID=0x%04x len=%d", cid, len(payload))
 		return
 	}
 	h.OnChannelData(ch, payload)
@@ -272,16 +269,14 @@ func (l *L2CAPManager) handleSignalling(handle uint16, payload []byte) {
 			binary.LittleEndian.PutUint16(resp[0:2], localCID)
 			binary.LittleEndian.PutUint16(resp[2:4], srcCID)
 			if !supported || h == nil {
-				log.Printf("[L2CAP] Rejecting ConnReq for unsupported PSM=0x%04x", psm)
+				logDebugf("[L2CAP] Rejecting ConnReq for unsupported PSM=0x%04x", psm)
 				binary.LittleEndian.PutUint16(resp[4:6], 0x0002) // PSM not supported
 				binary.LittleEndian.PutUint16(resp[6:8], 0x0000)
 				l.sendSig(handle, l2capConnResp, id, resp)
 				continue
 			}
 
-			if l.verbose {
-				log.Printf("[L2CAP] ConnReq PSM=0x%04x srcCID=0x%04x -> localCID=0x%04x", psm, srcCID, localCID)
-			}
+			logTracef("[L2CAP] ConnReq PSM=0x%04x srcCID=0x%04x -> localCID=0x%04x", psm, srcCID, localCID)
 			binary.LittleEndian.PutUint16(resp[4:6], 0x0000) // Connection successful
 			binary.LittleEndian.PutUint16(resp[6:8], 0x0000)
 			l.sendSig(handle, l2capConnResp, id, resp)
@@ -401,10 +396,8 @@ func (l *L2CAPManager) handleSignalling(handle uint16, payload []byte) {
 			if openCh != nil {
 				openCh <- nil
 			} else if ok && h != nil && ch.Open {
-				if l.verbose {
-					log.Printf("[L2CAP] Channel OPEN PSM=0x%04x localCID=0x%04x remoteCID=0x%04x peerMTU=%d",
-						ch.PSM, ch.LocalCID, ch.RemoteCID, ch.PeerMTU)
-				}
+				logTracef("[L2CAP] Channel OPEN PSM=0x%04x localCID=0x%04x remoteCID=0x%04x peerMTU=%d",
+					ch.PSM, ch.LocalCID, ch.RemoteCID, ch.PeerMTU)
 				h.OnChannelOpen(ch)
 			}
 

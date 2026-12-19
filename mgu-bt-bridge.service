@@ -5,8 +5,10 @@ After=local-fs.target aapd.service
 
 [Service]
 Slice=standard.slice
-# Replace -name, -ssid, -psk, and -bssid with your own MGU Wi-Fi Direct values
-ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge -v -name "BMW MGU" -ssid "DIRECT-BMW-MGU" -psk "CHANGE_ME" -bssid "00:00:00:00:00:00"
+# Defaults read -name, -ssid, -psk from /var/lib/connman/settings and -bssid from p2p-wlan0-0 automatically.
+# Pass -name, -ssid, -psk, and/or -bssid explicitly if you need to override auto-discovery.
+# Add -v (-log-level=debug) or -log-level=trace temporarily when debugging protocol/packet traffic.
+ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge
 Restart=always
 RestartSec=5
 StandardOutput=journal

@@ -19,12 +19,12 @@ func main() {
 	pid := flag.String("pid", "auto", "USB product ID hex, or 'auto'")
 	rtlFW := flag.String("rtl-fw", "", "Path to Realtek RTL8761B/BU epatch firmware (.bin/.dat); auto-searched if empty")
 	rtlCfg := flag.String("rtl-cfg", "", "Optional path to Realtek RTL8761B/BU config TLV (.bin); auto-searched if empty")
-	btName := flag.String("name", "BMW MGU", "Bluetooth Classic device name")
+	btName := flag.String("name", "auto", "Bluetooth Classic device name ('auto' reads P2PDevice.PeerName from ConnMan)")
 	aapdIP := flag.String("ip", "172.16.222.97", "MGU aapd IP address")
 	aapdPort := flag.Uint("port", 7612, "MGU aapd TCP port")
-	wifiSSID := flag.String("ssid", "DIRECT-BMW-MGU", "MGU Wi-Fi Direct SSID")
-	wifiPSK := flag.String("psk", "", "MGU Wi-Fi Direct passphrase")
-	wifiBSSID := flag.String("bssid", "", "MGU Wi-Fi Direct BSSID (p2p-wlan0-0 MAC)")
+	wifiSSID := flag.String("ssid", "auto", "MGU Wi-Fi Direct SSID ('auto' reads /var/lib/connman/settings)")
+	wifiPSK := flag.String("psk", "auto", "MGU Wi-Fi Direct passphrase ('auto' reads /var/lib/connman/settings)")
+	wifiBSSID := flag.String("bssid", "auto", "MGU Wi-Fi Direct BSSID ('auto' reads p2p-wlan0-0 MAC)")
 	keysPath := flag.String("keys", "/var/opt/mgu-bt-bridge/link_keys.json", "Path to persist Bluetooth link keys")
 	autoConnect := flag.Bool("autoconnect", true, "Automatically page and connect HFP to paired phones")
 	autoInterval := flag.Duration("autoconnect-interval", 5*time.Second, "Interval between auto-connect page attempts")
@@ -54,37 +54,45 @@ func main() {
 	aaKeyGate := flag.Bool("aa-key-gate", true, "Allow Android Auto during WOHNEN (5) when Vehicle2.statusKeySearch confirms key fob inside cabin")
 	btnWatch := flag.Bool("btn-watch", true, "Monitor BMW steering-wheel Phone button over SOME/IP to answer/hangup HFP calls")
 	telSnapback := flag.Bool("tel-snapback", true, "Snap back to Android Auto UI after steering-wheel TEL popup")
-	verbose := flag.Bool("v", false, "Verbose protocol logging")
+	logLevelFlag := flag.String("log-level", "info", "Log level: error, warn, info, debug, trace")
+	verbose := flag.Bool("v", false, "Shorthand for -log-level=debug")
 	flag.Parse()
+
+	lvl, err := resolveEffectiveLogLevel(*logLevelFlag, *verbose)
+	if err != nil {
+		log.Fatalf("ERR %v", err)
+	}
+	setLogLevel(lvl)
+	verbOn := lvl >= LevelDebug
 
 	usb, err := OpenUSBTransport(*vid, *pid)
 	if err != nil {
 		log.Fatalf("ERR OpenUSBTransport: %v", err)
 	}
 	defer usb.Close()
-	log.Printf("[USB] Opened %s (%s:%s)", usb.devPath, usb.vid, usb.pid)
+	logDebugf("[USB] Opened %s (%s:%s)", usb.devPath, usb.vid, usb.pid)
 
-	hci := NewHCIManager(usb, *keysPath, *verbose)
-	l2cap := NewL2CAPManager(hci, *verbose)
-	sdp := NewSDPServer(l2cap, *verbose)
-	rfcomm := NewRFCOMMManager(l2cap, *verbose)
-	hfp := NewHFPHandler(*verbose, *hfpVGS)
+	hci := NewHCIManager(usb, *keysPath, verbOn)
+	l2cap := NewL2CAPManager(hci, verbOn)
+	sdp := NewSDPServer(l2cap, verbOn)
+	rfcomm := NewRFCOMMManager(l2cap, verbOn)
+	hfp := NewHFPHandler(verbOn, *hfpVGS)
 	aa := NewAAHandler(AAConfig{
 		IP:    *aapdIP,
 		Port:  uint32(*aapdPort),
 		SSID:  *wifiSSID,
 		PSK:   *wifiPSK,
 		BSSID: *wifiBSSID,
-	}, *verbose)
+	}, verbOn)
 
 	l2cap.RegisterPSM(l2capPSMSDP, sdp)
 	wbsActive := *wbs && usb.SupportsWBS()
 	hfp.SetWBSEnabled(wbsActive)
 	hfp.SetDisablePhoneNREC(!*hfpNREC)
 	if wbsActive {
-		log.Printf("[HFP] Wideband Speech (mSBC 16 kHz) enabled (AT+BAC=1,2)")
+		logDebugf("[HFP] Wideband Speech (mSBC 16 kHz) enabled (AT+BAC=1,2)")
 	} else {
-		log.Printf("[HFP] Narrowband Speech (CVSD 8 kHz) only (wbs=%v, supportsWBS=%v)", *wbs, usb.SupportsWBS())
+		logDebugf("[HFP] Narrowband Speech (CVSD 8 kHz) only (wbs=%v, supportsWBS=%v)", *wbs, usb.SupportsWBS())
 	}
 
 	l2cap.RegisterPSM(l2capPSMRFCOMM, rfcomm)
@@ -108,7 +116,7 @@ func main() {
 
 	hfp.OnCodecSelected = func(codec uint8) {
 		if err := hci.SetVoiceCodec(codec); err != nil {
-			log.Printf("[HCI] ERR SetVoiceCodec(%d): %v", codec, err)
+			logErrorf("[HCI] ERR SetVoiceCodec(%d): %v", codec, err)
 		}
 	}
 
@@ -125,15 +133,15 @@ func main() {
 		audio.StopCall()
 	}
 	hci.OnACLAuthenticated = func(handle uint16, addr [6]byte) {
-		log.Printf("[AUTO] Authenticated with %s -> querying HFP AG SDP...", formatBDAddr(addr))
+		logDebugf("[AUTO] Authenticated with %s -> querying HFP AG SDP...", formatBDAddr(addr))
 		agCh, err := sdp.QueryHFPAGChannel(handle)
 		if err != nil {
-			log.Printf("[AUTO] SDP HFP AG query failed: %v", err)
+			logWarnf("[AUTO] SDP HFP AG query failed: %v", err)
 			return
 		}
-		log.Printf("[AUTO] Found phone HFP AG on RFCOMM channel %d -> connecting HFP...", agCh)
+		logDebugf("[AUTO] Found phone HFP AG on RFCOMM channel %d -> connecting HFP...", agCh)
 		if err := rfcomm.ConnectChannel(handle, agCh, hfp); err != nil {
-			log.Printf("[AUTO] HFP RFCOMM connect failed: %v", err)
+			logWarnf("[AUTO] HFP RFCOMM connect failed: %v", err)
 		}
 	}
 
@@ -152,7 +160,8 @@ func main() {
 		close(stopCh)
 		log.Fatalf("ERR Realtek firmware init: %v", err)
 	}
-	if err := hci.Init(*btName, defaultCOD); err != nil {
+	resolvedName := resolveBTName(*btName, "")
+	if err := hci.Init(resolvedName, defaultCOD); err != nil {
 		close(stopCh)
 		log.Fatalf("ERR HCI Init: %v", err)
 	}
@@ -164,7 +173,7 @@ func main() {
 	if *pwfWatch && *aaMinPWF > 0 {
 		hci.SetAAAllowed(false)
 		aa.SetAllowed(false)
-		log.Printf("[AA] Key/ignition gate active (VehicleCondition >= %d, or WOHNEN>=5 with interior key-fob=%v)", *aaMinPWF, *aaKeyGate)
+		logDebugf("[AA] Key/ignition gate active (VehicleCondition >= %d, or WOHNEN>=5 with interior key-fob=%v)", *aaMinPWF, *aaKeyGate)
 		var gateKnown, prevAllowed bool
 		var pwfState, keyState int
 		pwfName, keyName := "UNKNOWN", "UNKNOWN"
@@ -174,7 +183,7 @@ func main() {
 			if !gateKnown || prevAllowed != allowed {
 				gateKnown = true
 				prevAllowed = allowed
-				log.Printf("[AA] Key/ignition gate -> allowed=%v (%s)", allowed, reason)
+				logInfof("[AA] Gate -> allowed=%v (%s)", allowed, reason)
 			}
 		}
 		evalGate := func() {
@@ -205,7 +214,7 @@ func main() {
 			PollInterval:       *pwfPoll,
 			KeyEnabled:         keyGateActive,
 			BtnEnabled:         *btnWatch,
-			BtnDebug:           *verbose,
+			BtnDebug:           lvl >= LevelTrace,
 			TelSnapback:        *btnWatch && *telSnapback,
 			UID:                uint32(*pwfUID),
 			GID:                uint32(*pwfUID),
@@ -218,30 +227,32 @@ func main() {
 			OnPhoneButton: func(btn, state string) {
 				if btn == "TEL" && state == "DOWN" {
 					action := hfp.HandlePhoneButton(hci.HasActiveSCO())
-					log.Printf("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+					if action == "answer" || action == "hangup" {
+						logInfof("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+					} else {
+						logDebugf("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+					}
 				}
 			},
-		}, hci, *verbose)
+		}, hci, verbOn)
 	}
 
-	log.Printf("=================================================================")
-	log.Printf(" mgu-bt-bridge READY (%s:%s via usbfs)", usb.vid, usb.pid)
-	log.Printf(" BT Name: %q | COD: 0x%06X | PIN: 0000", *btName, defaultCOD)
-	log.Printf(" Target aapd: %s:%d | Wi-Fi: %s (%s)", *aapdIP, *aapdPort, *wifiSSID, *wifiBSSID)
-	log.Printf("=================================================================")
-	if *wifiPSK == "" || *wifiBSSID == "" || *wifiBSSID == "00:00:00:00:00:00" {
-		log.Printf("[AA] WARN -psk and/or -bssid not set; configure your MGU Wi-Fi Direct credentials via CLI flags")
+	resolvedSSID, resolvedPSK, resolvedBSSID := aa.cfg.resolveWifi()
+	logInfof("mgu-bt-bridge READY (usb=%s:%s bt=%q wifi=%q bssid=%s aapd=%s:%d wbs=%v log=%s)",
+		usb.vid, usb.pid, resolvedName, resolvedSSID, resolvedBSSID, *aapdIP, *aapdPort, wbsActive, lvl)
+	if resolvedPSK == "" || resolvedBSSID == "" || resolvedBSSID == "00:00:00:00:00:00" {
+		logWarnf("[AA] WARN Wi-Fi Direct PSK and/or BSSID unavailable (checked ConnMan/sysfs + CLI flags); configure via /var/lib/connman/settings or -ssid/-psk/-bssid")
 	}
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	select {
 	case <-sigCh:
-		log.Printf("Shutting down mgu-bt-bridge...")
+		logInfof("Shutting down mgu-bt-bridge...")
 		audio.StopCall()
 		close(stopCh)
 	case err := <-usbErrCh:
-		log.Printf("USB transport disconnected (%v), exiting for service restart...", err)
+		logErrorf("USB transport disconnected (%v), exiting for service restart...", err)
 		audio.StopCall()
 		close(stopCh)
 		usb.Close()

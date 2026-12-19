@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"sync"
 	"time"
 )
@@ -114,9 +113,7 @@ func (r *RFCOMMManager) OnChannelOpen(l2ch *L2CAPChannel) {
 		dlcs: make(map[uint8]*dlcState),
 	}
 	r.mu.Unlock()
-	if r.verbose {
-		log.Printf("[RFCOMM] L2CAP channel open (handle=0x%04x, cid=0x%04x)", l2ch.Handle, l2ch.LocalCID)
-	}
+	logTracef("[RFCOMM] L2CAP channel open (handle=0x%04x, cid=0x%04x)", l2ch.Handle, l2ch.LocalCID)
 }
 
 func (r *RFCOMMManager) OnChannelClose(l2ch *L2CAPChannel) {
@@ -181,11 +178,9 @@ func (s *RFCOMMSession) sendFrame(addr, ctrl byte, info []byte) {
 	} else {
 		pkt[len(pkt)-1] = rfcommFCS(pkt[:3])
 	}
-	if s.mgr.verbose {
-		log.Printf("[RFCOMM >>] hex=%x", pkt)
-	}
+	logTracef("[RFCOMM >>] hex=%x", pkt)
 	if err := s.mgr.l2cap.Send(s.l2ch, pkt); err != nil {
-		log.Printf("[RFCOMM] ERR l2cap.Send: %v", err)
+		logErrorf("[RFCOMM] ERR l2cap.Send: %v", err)
 	}
 }
 
@@ -237,9 +232,7 @@ func (s *RFCOMMSession) SendData(dlci uint8, data []byte) {
 	s.mu.Unlock()
 
 	addr := (dlci << 2) | s.crBit() | 0x01
-	if s.mgr.verbose {
-		log.Printf("[RFCOMM] SendData dlci=%d sendNow=%d queued=%v creditFlow=%v", dlci, len(toSend), len(toSend) == 0, creditFlow)
-	}
+	logTracef("[RFCOMM] SendData dlci=%d sendNow=%d queued=%v creditFlow=%v", dlci, len(toSend), len(toSend) == 0, creditFlow)
 	for _, pkt := range toSend {
 		s.sendFrame(addr, rfcommUIH, pkt)
 	}
@@ -283,9 +276,7 @@ func (s *RFCOMMSession) handleFrame(frame []byte) {
 			s.mu.Lock()
 			s.muxOpen = true
 			s.mu.Unlock()
-			if s.mgr.verbose {
-				log.Printf("[RFCOMM] Mux SABM -> UA")
-			}
+			logTracef("[RFCOMM] Mux SABM -> UA")
 			// UA response with EA=1, CR=cr (echo command/response)
 			s.sendFrame((0<<2)|(cr<<1)|1, rfcommUA|rfcommPF, nil)
 			return
@@ -296,7 +287,7 @@ func (s *RFCOMMSession) handleFrame(frame []byte) {
 		h := s.mgr.handlers[chNum]
 		s.mgr.mu.RUnlock()
 		if h == nil {
-			log.Printf("[RFCOMM] Rejecting SABM for unregistered channel %d (dlci=%d)", chNum, dlci)
+			logDebugf("[RFCOMM] Rejecting SABM for unregistered channel %d (dlci=%d)", chNum, dlci)
 			s.sendFrame((dlci<<2)|(cr<<1)|1, rfcommDM|rfcommPF, nil)
 			return
 		}
@@ -310,7 +301,7 @@ func (s *RFCOMMSession) handleFrame(frame []byte) {
 		d.open = true
 		s.mu.Unlock()
 
-		log.Printf("[RFCOMM] Channel %d (DLCI=%d) SABM -> UA (OPEN)", chNum, dlci)
+		logTracef("[RFCOMM] Channel %d (DLCI=%d) SABM -> UA (OPEN)", chNum, dlci)
 		s.sendFrame((dlci<<2)|(cr<<1)|1, rfcommUA|rfcommPF, nil)
 
 		// Send MSC (Modem Status Command) on DLCI 0 to signal ready (DTR/RTS/DCD)
@@ -408,8 +399,8 @@ func (s *RFCOMMSession) handleFrame(frame []byte) {
 		}
 		s.mu.Unlock()
 
-		if s.mgr.verbose && dlci != 0 {
-			log.Printf("[RFCOMM] RX UIH dlci=%d pf=%v granted=%d payloadLen=%d", dlci, pf, grantedCredits, len(payload))
+		if dlci != 0 {
+			logTracef("[RFCOMM] RX UIH dlci=%d pf=%v granted=%d payloadLen=%d", dlci, pf, grantedCredits, len(payload))
 		}
 		if len(flushPkts) > 0 {
 			addr := (dlci << 2) | s.crBit() | 0x01
@@ -453,9 +444,7 @@ func (s *RFCOMMSession) handleMCC(info []byte) {
 		return
 	}
 	val := info[2 : 2+mccLen]
-	if s.mgr.verbose {
-		log.Printf("[RFCOMM] RX MCC type=0x%02x cr=%d val=%x", mccType, mccCR, val)
-	}
+	logTracef("[RFCOMM] RX MCC type=0x%02x cr=%d val=%x", mccType, mccCR, val)
 
 	if mccCR == 0 {
 		// Response to our command
@@ -476,9 +465,7 @@ func (s *RFCOMMSession) handleMCC(info []byte) {
 				d.pnCh = nil
 			}
 			s.mu.Unlock()
-			if s.mgr.verbose {
-				log.Printf("[RFCOMM] PN Resp dlci=%d cl=0x%02x mtu=%d txCredits=%d", dlci, clBits, peerMTU, val[7])
-			}
+			logTracef("[RFCOMM] PN Resp dlci=%d cl=0x%02x mtu=%d txCredits=%d", dlci, clBits, peerMTU, val[7])
 			if pnCh != nil {
 				close(pnCh)
 			}
@@ -517,9 +504,7 @@ func (s *RFCOMMSession) handleMCC(info []byte) {
 		d.txCredits = int(val[7])
 		s.mu.Unlock()
 
-		if s.mgr.verbose {
-			log.Printf("[RFCOMM] PN dlci=%d ch=%d mtu=%d creditFlow=%v txCredits=%d", dlci, dlci>>1, peerMTU, creditFlow, d.txCredits)
-		}
+		logTracef("[RFCOMM] PN dlci=%d ch=%d mtu=%d creditFlow=%v txCredits=%d", dlci, dlci>>1, peerMTU, creditFlow, d.txCredits)
 
 		resp := make([]byte, 10)
 		resp[0] = (mccPN << 2) | 0x01 // CR=0, EA=1
@@ -645,7 +630,7 @@ func (r *RFCOMMManager) ConnectChannel(handle uint16, remoteCh uint8, handler RF
 
 	// 4. Send MSC and notify handler
 	sess.sendMSC((dlci << 2) | 0x03)
-	log.Printf("[RFCOMM] Outgoing Channel %d (DLCI=%d) OPEN", remoteCh, dlci)
+	logTracef("[RFCOMM] Outgoing Channel %d (DLCI=%d) OPEN", remoteCh, dlci)
 	if handler != nil {
 		handler.OnRFCOMMOpen(sess, dlci)
 	}

@@ -3,9 +3,20 @@ package main
 import (
 	"encoding/binary"
 	"encoding/hex"
-	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	defaultConnmanSettingsPath = "/var/lib/connman/settings"
+	defaultP2PIfaceAddrPath    = "/sys/class/net/p2p-wlan0-0/address"
+	defaultP2PIfaceAddrGlob    = "/sys/class/net/p2p-wlan0-*/address"
+	defaultFallbackBTName      = "BMW MGU"
+	defaultFallbackWifiSSID    = "DIRECT-BMW-MGU"
 )
 
 const (
@@ -17,11 +28,153 @@ const (
 )
 
 type AAConfig struct {
-	IP    string
-	Port  uint32
-	SSID  string
-	PSK   string
-	BSSID string
+	IP                  string
+	Port                uint32
+	SSID                string
+	PSK                 string
+	BSSID               string
+	ConnmanSettingsPath string // optional override; defaults to /var/lib/connman/settings
+	P2PAddrPath         string // optional override; defaults to /sys/class/net/p2p-wlan0-0/address
+	P2PAddrGlob         string // optional override; defaults to /sys/class/net/p2p-wlan0-*/address
+}
+
+type connmanP2PInfo struct {
+	PeerName    string
+	SsidPostfix string
+	Passphrase  string
+}
+
+func isAutoConfigValue(v string) bool {
+	s := strings.TrimSpace(v)
+	return s == "" || strings.EqualFold(s, "auto") || s == "CHANGE_ME" || s == "00:00:00:00:00:00"
+}
+
+func parseConnmanP2PSettings(data []byte) connmanP2PInfo {
+	var info connmanP2PInfo
+	inP2P := false
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inP2P = strings.EqualFold(line, "[P2P]")
+			continue
+		}
+		if !inP2P {
+			continue
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		switch key {
+		case "P2PDevice.PeerName":
+			info.PeerName = val
+		case "P2PDevice.SsidPostfix":
+			info.SsidPostfix = val
+		case "P2PDevice.Passphrase":
+			info.Passphrase = val
+		}
+	}
+	return info
+}
+
+func readConnmanP2PSettings(path string) connmanP2PInfo {
+	if path == "" {
+		path = defaultConnmanSettingsPath
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return connmanP2PInfo{}
+	}
+	return parseConnmanP2PSettings(data)
+}
+
+func readSysfsMAC(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	mac := strings.ToUpper(strings.TrimSpace(string(data)))
+	if mac == "" || mac == "00:00:00:00:00:00" {
+		return ""
+	}
+	return mac
+}
+
+func readP2PBSSID(primaryPath, globPattern string) string {
+	if primaryPath == "" {
+		primaryPath = defaultP2PIfaceAddrPath
+	}
+	if mac := readSysfsMAC(primaryPath); mac != "" {
+		return mac
+	}
+	if globPattern == "" {
+		globPattern = defaultP2PIfaceAddrGlob
+	}
+	matches, err := filepath.Glob(globPattern)
+	if err != nil || len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	for _, m := range matches {
+		if mac := readSysfsMAC(m); mac != "" {
+			return mac
+		}
+	}
+	return ""
+}
+
+func resolveBTName(configured, settingsPath string) string {
+	if !isAutoConfigValue(configured) {
+		return configured
+	}
+	p2p := readConnmanP2PSettings(settingsPath)
+	if p2p.PeerName != "" {
+		return p2p.PeerName
+	}
+	return defaultFallbackBTName
+}
+
+func (c AAConfig) resolveWifi() (ssid, psk, bssid string) {
+	needSSID := isAutoConfigValue(c.SSID)
+	needPSK := isAutoConfigValue(c.PSK)
+	needBSSID := isAutoConfigValue(c.BSSID)
+
+	var p2p connmanP2PInfo
+	if needSSID || needPSK {
+		p2p = readConnmanP2PSettings(c.ConnmanSettingsPath)
+	}
+
+	if needSSID {
+		postfix := p2p.SsidPostfix
+		if postfix == "" {
+			postfix = p2p.PeerName
+		}
+		if postfix != "" {
+			ssid = "DIRECT-" + postfix
+		} else {
+			ssid = defaultFallbackWifiSSID
+		}
+	} else {
+		ssid = c.SSID
+	}
+
+	if needPSK {
+		psk = p2p.Passphrase
+	} else {
+		psk = c.PSK
+	}
+
+	if needBSSID {
+		bssid = readP2PBSSID(c.P2PAddrPath, c.P2PAddrGlob)
+	} else {
+		bssid = c.BSSID
+	}
+	return ssid, psk, bssid
 }
 
 type AAState int
@@ -70,10 +223,10 @@ func (a *AAHandler) SetAllowed(allowed bool) {
 	a.mu.Unlock()
 
 	if prev != allowed {
-		log.Printf("[AA] Android Auto start gate -> allowed=%v", allowed)
+		logDebugf("[AA] Start gate -> allowed=%v", allowed)
 	}
 	if shouldStart {
-		log.Printf("[AA] Vehicle gate cleared with Ch 1 open -> starting Android Auto handoff")
+		logDebugf("[AA] Vehicle gate cleared with Ch 1 open -> starting Android Auto handoff")
 		go a.launchHandshake(startGen)
 	}
 }
@@ -119,14 +272,19 @@ func (a *AAHandler) buildWifiStartRequest() []byte {
 	return frameAAPacket(msgWifiStartRequest, p)
 }
 
-func (a *AAHandler) buildWifiInfoResponse() []byte {
+func (a *AAHandler) buildWifiInfoResponseWith(ssid, psk, bssid string) []byte {
 	var p []byte
-	p = appendStringField(p, 1, a.cfg.SSID)
-	p = appendStringField(p, 2, a.cfg.PSK)
-	p = appendStringField(p, 3, a.cfg.BSSID)
+	p = appendStringField(p, 1, ssid)
+	p = appendStringField(p, 2, psk)
+	p = appendStringField(p, 3, bssid)
 	p = appendUintField(p, 4, 8) // WPA2_PERSONAL
 	p = appendUintField(p, 5, 1) // STATIC
 	return frameAAPacket(msgWifiInfoResponse, p)
+}
+
+func (a *AAHandler) buildWifiInfoResponse() []byte {
+	ssid, psk, bssid := a.cfg.resolveWifi()
+	return a.buildWifiInfoResponseWith(ssid, psk, bssid)
 }
 
 func (a *AAHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
@@ -140,9 +298,9 @@ func (a *AAHandler) OnRFCOMMOpen(session *RFCOMMSession, dlci uint8) {
 	allowed := a.allowed
 	a.mu.Unlock()
 
-	log.Printf("[AA] *** PHONE CONNECTED TO ANDROID AUTO RFCOMM CHANNEL 1! ***")
+	logDebugf("[AA] Phone connected on RFCOMM Channel 1")
 	if !allowed {
-		log.Printf("[AA] Holding WifiStartRequest (key/ignition VehicleCondition gate not met yet)")
+		logDebugf("[AA] Holding WifiStartRequest (key/ignition gate not met yet)")
 		return
 	}
 	go a.launchHandshake(gen)
@@ -163,7 +321,7 @@ func (a *AAHandler) launchHandshake(gen uint64) {
 	shouldProactive := a.gen == gen && (a.session != nil || a.sendOverride != nil) && a.state == aaSentStartReq && a.allowed
 	a.mu.Unlock()
 	if shouldProactive {
-		log.Printf("[AA] Proactively transmitting WifiInfoResponse...")
+		logDebugf("[AA] Proactively transmitting WifiInfoResponse")
 		a.sendWifiInfo(gen)
 	}
 
@@ -172,7 +330,7 @@ func (a *AAHandler) launchHandshake(gen uint64) {
 	shouldRetry := a.gen == gen && (a.session != nil || a.sendOverride != nil) && a.state == aaSentInfoResp && a.allowed
 	a.mu.Unlock()
 	if shouldRetry {
-		log.Printf("[AA] Retry guard: Re-transmitting WifiInfoResponse...")
+		logDebugf("[AA] Retry guard: Re-transmitting WifiInfoResponse")
 		a.sendWifiInfo(gen)
 	}
 }
@@ -185,7 +343,7 @@ func (a *AAHandler) OnRFCOMMClose(session *RFCOMMSession, dlci uint8) {
 		a.gen++
 	}
 	a.mu.Unlock()
-	log.Printf("[AA] RFCOMM Channel 1 closed")
+	logDebugf("[AA] RFCOMM Channel 1 closed")
 }
 
 func (a *AAHandler) isGenActive(gen uint64) bool {
@@ -220,7 +378,8 @@ func (a *AAHandler) sendWifiStart(gen uint64) {
 
 	pkt := a.buildWifiStartRequest()
 	a.sendPacket(sess, dlci, pkt)
-	log.Printf("[AA >>] SENT WifiStartRequest (%s:%d) hex=%s", a.cfg.IP, a.cfg.Port, hex.EncodeToString(pkt))
+	logDebugf("[AA] Sent WifiStartRequest (%s:%d)", a.cfg.IP, a.cfg.Port)
+	logTracef("[AA >>] WifiStartRequest hex=%s", hex.EncodeToString(pkt))
 }
 
 func (a *AAHandler) sendWifiInfo(gen uint64) {
@@ -236,9 +395,11 @@ func (a *AAHandler) sendWifiInfo(gen uint64) {
 	}
 	a.mu.Unlock()
 
-	pkt := a.buildWifiInfoResponse()
+	ssid, psk, bssid := a.cfg.resolveWifi()
+	pkt := a.buildWifiInfoResponseWith(ssid, psk, bssid)
 	a.sendPacket(sess, dlci, pkt)
-	log.Printf("[AA >>] SENT WifiInfoResponse (SSID=%q BSSID=%s) hex=%s", a.cfg.SSID, a.cfg.BSSID, hex.EncodeToString(pkt))
+	logDebugf("[AA] Sent WifiInfoResponse (SSID=%q BSSID=%s)", ssid, bssid)
+	logTracef("[AA >>] WifiInfoResponse hex=%s", hex.EncodeToString(pkt))
 }
 
 func (a *AAHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byte) {
@@ -261,23 +422,24 @@ func (a *AAHandler) OnRFCOMMData(session *RFCOMMSession, dlci uint8, data []byte
 	for _, pkt := range pkts {
 		msgID := binary.BigEndian.Uint16(pkt[2:4])
 		msgLen := binary.BigEndian.Uint16(pkt[0:2])
-		log.Printf("[AA <<] RECV msgID=%d len=%d hex=%s", msgID, msgLen, hex.EncodeToString(pkt))
+		logTracef("[AA <<] RECV msgID=%d len=%d hex=%s", msgID, msgLen, hex.EncodeToString(pkt))
 
 		switch msgID {
 		case msgWifiInfoRequest:
 			if !a.IsAllowed() {
-				log.Printf("[AA <<] -> MSG_WIFI_INFO_REQUEST held (key/ignition gate not cleared)")
+				logDebugf("[AA] MSG_WIFI_INFO_REQUEST held (key/ignition gate not cleared)")
 				continue
 			}
-			log.Printf("[AA <<] -> MSG_WIFI_INFO_REQUEST: Answering immediately!")
+			logDebugf("[AA] MSG_WIFI_INFO_REQUEST -> answering immediately")
 			a.sendWifiInfo(gen)
 		case msgWifiStartResponse:
-			log.Printf("[AA <<] -> MSG_WIFI_START_RESPONSE: Phone accepted projection params!")
+			logDebugf("[AA] MSG_WIFI_START_RESPONSE: phone accepted projection params")
 		case msgWifiConnectStatus:
 			a.mu.Lock()
 			a.state = aaComplete
 			a.mu.Unlock()
-			log.Printf("[AA <<] *** ANDROID AUTO WIRELESS HANDSHAKE COMPLETE! ***")
+			ssid, _, _ := a.cfg.resolveWifi()
+			logInfof("[AA] Wireless handshake complete (SSID=%q)", ssid)
 		}
 	}
 }
