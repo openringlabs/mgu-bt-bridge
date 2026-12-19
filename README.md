@@ -79,8 +79,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 
 ## MGU Deployment
 
-1. **Verify or auto-discover Wi-Fi Direct credentials:** By default (`auto`), `mgu-bt-bridge` reads `-name`, `-ssid`, and `-psk` directly from `/var/lib/connman/settings` (`[P2P]`) and `-bssid` from `/sys/class/net/p2p-wlan0-0/address` dynamically on every AA handshake—so passphrase rotations are picked up without editing the service file. (To inspect them manually on the MGU, check `cat /var/lib/connman/settings` and `ip link show p2p-wlan0-0`.)
-2. **Copy the binary** to `/var/opt/mgu-bt-bridge/`:
+1. **Copy the binary** to `/var/opt/mgu-bt-bridge/`:
    ```sh
    scp mgu-bt-bridge root@<MGU_IP>:/var/opt/mgu-bt-bridge/mgu-bt-bridge
    ```
@@ -88,11 +87,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
    ```sh
    scp rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat root@<MGU_IP>:/var/opt/mgu-bt-bridge/
    ```
-3. **Use [mgu-bt-bridge.service](mgu-bt-bridge.service)** as-is (or pass explicit `-name`, `-ssid`, `-psk`, `-bssid` flags to override auto-discovery, and add `-v` only when debugging):
-   ```ini
-   ExecStart=/var/opt/mgu-bt-bridge/mgu-bt-bridge
-   ```
-4. **Install and enable the service** (mounts `/` read-write briefly to install the unit file, then remounts read-only):
+2. **Install [mgu-bt-bridge.service](mgu-bt-bridge.service)** (mounts `/` read-write briefly, then remounts read-only):
    ```sh
    mount -o remount,rw / && \
    cp mgu-bt-bridge.service /etc/systemd/system/mgu-bt-bridge.service && \
@@ -101,10 +96,14 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
    systemctl enable --now mgu-bt-bridge && \
    mount -o remount,ro /
    ```
-5. **View live logs:**
+   The unit runs `/var/opt/mgu-bt-bridge/mgu-bt-bridge` with no hardcoded vehicle flags and default `info` logging (major events only). Add `-v` (`debug`) or `-log-level=trace` temporarily when troubleshooting.
+3. **View live logs:**
    ```sh
    journalctl -u mgu-bt-bridge -f
    ```
+
+> [!NOTE]
+> **Automatic Wi-Fi & BT Configuration:** With default `auto` flags, `mgu-bt-bridge` reads `-name`, `-ssid`, and `-psk` from `/var/lib/connman/settings` (`[P2P]`) and `-bssid` from `/sys/class/net/p2p-wlan0-0/address` on each Android Auto handshake—so passphrase changes are picked up automatically without restarting or editing the service file. Passing explicit values in `/etc/systemd/system/mgu-bt-bridge.service` overrides auto-discovery.
 
 ---
 
