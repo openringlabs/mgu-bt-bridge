@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,11 +105,11 @@ var knownBTAdapters = []usbAdapterCandidate{
 }
 
 type usbDeviceMatch struct {
-	vid        string
-	pid        string
-	bus        int
-	dev        int
-	sysfsDir   string
+	vid         string
+	pid         string
+	bus         int
+	dev         int
+	sysfsDir    string
 	scoAltSizes map[uint8]uint16
 }
 
@@ -158,6 +159,8 @@ func readUSBTrimmed(path string) string {
 	}
 	return strings.ToLower(strings.TrimSpace(string(b)))
 }
+
+var errNoUSBAdapter = errors.New("no supported USB Bluetooth adapter found")
 
 func findUSBDevice(vid, pid string) (usbDeviceMatch, error) {
 	entries, err := os.ReadDir("/sys/bus/usb/devices")
@@ -224,7 +227,7 @@ func findUSBDevice(vid, pid string) (usbDeviceMatch, error) {
 				return buildMatch(d), nil
 			}
 		}
-		return usbDeviceMatch{}, fmt.Errorf("USB device %s:%s not found in /sys/bus/usb/devices", vid, pid)
+		return usbDeviceMatch{}, fmt.Errorf("%w: USB device %s:%s not found in /sys/bus/usb/devices", errNoUSBAdapter, vid, pid)
 	}
 
 	for _, known := range knownBTAdapters {
@@ -239,7 +242,7 @@ func findUSBDevice(vid, pid string) (usbDeviceMatch, error) {
 			return buildMatch(d), nil
 		}
 	}
-	return usbDeviceMatch{}, fmt.Errorf("no supported USB Bluetooth adapter found in /sys/bus/usb/devices")
+	return usbDeviceMatch{}, fmt.Errorf("%w in /sys/bus/usb/devices", errNoUSBAdapter)
 }
 
 func isTimeoutErr(err error) bool {

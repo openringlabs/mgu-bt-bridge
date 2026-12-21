@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -14,9 +16,337 @@ const (
 	defaultCOD = 0x6C0420 // Car Audio / Hands-Free Telephony
 )
 
+var errShuttingDown = errors.New("shutting down")
+
+type bridgeConfig struct {
+	vid          string
+	pid          string
+	usbPoll      time.Duration
+	rtlFW        string
+	rtlCfg       string
+	btName       string
+	aapdIP       string
+	aapdPort     uint
+	wifiSSID     string
+	wifiPSK      string
+	wifiBSSID    string
+	keysPath     string
+	autoConnect  bool
+	autoInterval time.Duration
+	autoWindow   time.Duration
+	scoAudio     bool
+	amSource     uint
+	amSink       uint
+	amCapSource  uint
+	amCapSink    uint
+	amPlayDev    string
+	amCapDev     string
+	scoAlt       uint
+	scoTXLen     uint
+	wbs          bool
+	hfpVGS       int
+	hfpNREC      bool
+	scriptDir    string
+	pythonBin    string
+	nodeBin      string
+	pwfWatch     bool
+	pwfMaxPark   int
+	pwfDebounce  time.Duration
+	pwfPoll      time.Duration
+	pwfUID       uint
+	pwfConfig    string
+	aaMinPWF     int
+	aaKeyGate    bool
+	btnWatch     bool
+	telSnapback  bool
+}
+
+func waitForUSBTransport(stopCh <-chan struct{}, vid, pid string, pollInterval time.Duration, openFn func(string, string) (*USBTransport, error)) (*USBTransport, error) {
+	usb, err := openFn(vid, pid)
+	if err == nil {
+		return usb, nil
+	}
+	if pollInterval <= 0 {
+		return nil, err
+	}
+
+	var lastErr string
+	logMiss := func(openErr error) {
+		msg := openErr.Error()
+		if msg == lastErr {
+			return
+		}
+		lastErr = msg
+		if errors.Is(openErr, errNoUSBAdapter) {
+			logInfof("[USB] %v; waiting in-process for dongle (poll=%v)...", openErr, pollInterval)
+		} else {
+			logWarnf("[USB] WARN OpenUSBTransport: %v; retrying in %v...", openErr, pollInterval)
+		}
+	}
+	logMiss(err)
+
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return nil, errShuttingDown
+		case <-ticker.C:
+			usb, err = openFn(vid, pid)
+			if err == nil {
+				logInfof("[USB] Bluetooth adapter detected (%s:%s on %s)", usb.vid, usb.pid, usb.devPath)
+				return usb, nil
+			}
+			logMiss(err)
+		}
+	}
+}
+
+func sleepOrStop(stopCh <-chan struct{}, d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-stopCh:
+			return true
+		default:
+			return false
+		}
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-stopCh:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+func runBridgeSession(quitCh <-chan struct{}, cfg bridgeConfig, lvl LogLevel, usb *USBTransport) (bool, error) {
+	verbOn := lvl >= LevelDebug
+	logDebugf("[USB] Opened %s (%s:%s)", usb.devPath, usb.vid, usb.pid)
+
+	hci := NewHCIManager(usb, cfg.keysPath, verbOn)
+	l2cap := NewL2CAPManager(hci, verbOn)
+	sdp := NewSDPServer(l2cap, verbOn)
+	rfcomm := NewRFCOMMManager(l2cap, verbOn)
+	hfp := NewHFPHandler(verbOn, cfg.hfpVGS)
+	aa := NewAAHandler(AAConfig{
+		IP:    cfg.aapdIP,
+		Port:  uint32(cfg.aapdPort),
+		SSID:  cfg.wifiSSID,
+		PSK:   cfg.wifiPSK,
+		BSSID: cfg.wifiBSSID,
+	}, verbOn)
+
+	l2cap.RegisterPSM(l2capPSMSDP, sdp)
+	wbsActive := cfg.wbs && usb.SupportsWBS()
+	hfp.SetWBSEnabled(wbsActive)
+	hfp.SetDisablePhoneNREC(!cfg.hfpNREC)
+	if wbsActive {
+		logDebugf("[HFP] Wideband Speech (mSBC 16 kHz) enabled (AT+BAC=1,2)")
+	} else {
+		logDebugf("[HFP] Narrowband Speech (CVSD 8 kHz) only (wbs=%v, supportsWBS=%v)", cfg.wbs, usb.SupportsWBS())
+	}
+
+	l2cap.RegisterPSM(l2capPSMRFCOMM, rfcomm)
+	rfcomm.RegisterChannel(1, aa)
+	rfcomm.RegisterChannel(2, hfp)
+
+	audio := NewAudioBridge(AudioConfig{
+		Enabled:     cfg.scoAudio,
+		SourceID:    uint16(cfg.amSource),
+		SinkID:      uint16(cfg.amSink),
+		CapSourceID: uint16(cfg.amCapSource),
+		CapSinkID:   uint16(cfg.amCapSink),
+		PlayDev:     cfg.amPlayDev,
+		CapDev:      cfg.amCapDev,
+		SCOAlt:      uint8(cfg.scoAlt),
+		SCOTXLen:    uint16(cfg.scoTXLen),
+		ScriptDir:   cfg.scriptDir,
+		PythonBin:   cfg.pythonBin,
+		NodeBin:     cfg.nodeBin,
+	}, usb)
+
+	hfp.OnCodecSelected = func(codec uint8) {
+		if err := hci.SetVoiceCodec(codec); err != nil {
+			logErrorf("[HCI] ERR SetVoiceCodec(%d): %v", codec, err)
+		}
+	}
+
+	hci.OnL2CAPPDU = l2cap.HandlePDU
+	hci.OnACLDisconnected = func(handle uint16, reason byte) {
+		audio.StopCall()
+		l2cap.HandleDisconnect(handle)
+	}
+	hci.OnSCOConnected = func(handle uint16, txPktLen uint16, rxPktLen uint16) {
+		codec := hci.VoiceCodec()
+		go audio.StartCall(handle, txPktLen, codec)
+	}
+	hci.OnSCODisconnected = func(handle uint16, reason byte) {
+		audio.StopCall()
+	}
+	hci.OnACLAuthenticated = func(handle uint16, addr [6]byte) {
+		logDebugf("[AUTO] Authenticated with %s -> querying HFP AG SDP...", formatBDAddr(addr))
+		agCh, err := sdp.QueryHFPAGChannel(handle)
+		if err != nil {
+			logWarnf("[AUTO] SDP HFP AG query failed: %v", err)
+			return
+		}
+		logDebugf("[AUTO] Found phone HFP AG on RFCOMM channel %d -> connecting HFP...", agCh)
+		if err := rfcomm.ConnectChannel(handle, agCh, hfp); err != nil {
+			logWarnf("[AUTO] HFP RFCOMM connect failed: %v", err)
+		}
+	}
+
+	stopCh := make(chan struct{})
+	usbErrCh := make(chan error, 2)
+	onUSBErr := func(err error) {
+		select {
+		case usbErrCh <- err:
+		default:
+		}
+	}
+
+	var ioWg sync.WaitGroup
+	var bgWg sync.WaitGroup
+	var stopOnce sync.Once
+	cleanup := func() {
+		stopOnce.Do(func() {
+			audio.StopCall()
+			close(stopCh)
+			usb.Close()
+			ioWg.Wait()
+			bgWg.Wait()
+		})
+	}
+
+	ioWg.Add(2)
+	go func() {
+		defer ioWg.Done()
+		usb.ReadEvents(stopCh, hci.HandleEvent, onUSBErr)
+	}()
+	go func() {
+		defer ioWg.Done()
+		usb.ReadACL(stopCh, hci.HandleACL, onUSBErr)
+	}()
+
+	if err := EnsureRealtekFirmware(hci, cfg.rtlFW, cfg.rtlCfg); err != nil {
+		cleanup()
+		return true, fmt.Errorf("Realtek firmware init: %w", err)
+	}
+	resolvedName := resolveBTName(cfg.btName, "")
+	if err := hci.Init(resolvedName, defaultCOD); err != nil {
+		cleanup()
+		return true, fmt.Errorf("HCI Init: %w", err)
+	}
+
+	var onVehicleCondition func(state int, name string)
+	var onKeySearch func(state int, name string)
+	var onPWFFailOpen func()
+	keyGateActive := cfg.pwfWatch && cfg.aaMinPWF > 0 && cfg.aaKeyGate
+	if cfg.pwfWatch && cfg.aaMinPWF > 0 {
+		hci.SetAAAllowed(false)
+		aa.SetAllowed(false)
+		logDebugf("[AA] Key/ignition gate active (VehicleCondition >= %d, or WOHNEN>=5 with interior key-fob=%v)", cfg.aaMinPWF, cfg.aaKeyGate)
+		var gateKnown, prevAllowed bool
+		var pwfState, keyState int
+		pwfName, keyName := "UNKNOWN", "UNKNOWN"
+		setAAGate := func(allowed bool, reason string) {
+			hci.SetAAAllowed(allowed)
+			aa.SetAllowed(allowed)
+			if !gateKnown || prevAllowed != allowed {
+				gateKnown = true
+				prevAllowed = allowed
+				logInfof("[AA] Gate -> allowed=%v (%s)", allowed, reason)
+			}
+		}
+		evalGate := func() {
+			allowed := shouldAllowAA(cfg.aaMinPWF, cfg.aaKeyGate, pwfState, keyState)
+			setAAGate(allowed, fmt.Sprintf("PWF=%d %s, Key=%d %s", pwfState, pwfName, keyState, keyName))
+		}
+		onVehicleCondition = func(state int, name string) {
+			pwfState, pwfName = state, name
+			evalGate()
+		}
+		onKeySearch = func(state int, name string) {
+			keyState, keyName = state, name
+			evalGate()
+		}
+		onPWFFailOpen = func() {
+			setAAGate(true, "PWF watcher unavailable; failing open")
+		}
+	}
+
+	if cfg.autoConnect {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			hci.AutoConnectLoop(stopCh, cfg.autoInterval, cfg.autoWindow)
+		}()
+	}
+	if cfg.pwfWatch || cfg.btnWatch || keyGateActive {
+		bgWg.Add(1)
+		go func() {
+			defer bgWg.Done()
+			StartPWFWatcher(stopCh, PWFConfig{
+				Enabled:            cfg.pwfWatch,
+				MaxParkState:       cfg.pwfMaxPark,
+				Debounce:           cfg.pwfDebounce,
+				PollInterval:       cfg.pwfPoll,
+				KeyEnabled:         keyGateActive,
+				BtnEnabled:         cfg.btnWatch,
+				BtnDebug:           lvl >= LevelTrace,
+				TelSnapback:        cfg.btnWatch && cfg.telSnapback,
+				UID:                uint32(cfg.pwfUID),
+				GID:                uint32(cfg.pwfUID),
+				ConfigPath:         cfg.pwfConfig,
+				ScriptDir:          cfg.scriptDir,
+				NodeBin:            cfg.nodeBin,
+				OnVehicleCondition: onVehicleCondition,
+				OnKeySearch:        onKeySearch,
+				OnFailOpen:         onPWFFailOpen,
+				OnPhoneButton: func(btn, state string) {
+					if btn == "TEL" && state == "DOWN" {
+						action := hfp.HandlePhoneButton(hci.HasActiveSCO())
+						if action == "answer" || action == "hangup" {
+							logInfof("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+						} else {
+							logDebugf("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
+						}
+					}
+				},
+			}, hci, verbOn)
+		}()
+	}
+
+	resolvedSSID, resolvedPSK, resolvedBSSID := aa.cfg.resolveWifi()
+	logInfof("mgu-bt-bridge READY (usb=%s:%s bt=%q wifi=%q bssid=%s aapd=%s:%d wbs=%v log=%s)",
+		usb.vid, usb.pid, resolvedName, resolvedSSID, resolvedBSSID, cfg.aapdIP, cfg.aapdPort, wbsActive, lvl)
+	if resolvedPSK == "" || resolvedBSSID == "" || resolvedBSSID == "00:00:00:00:00:00" {
+		logWarnf("[AA] WARN Wi-Fi Direct PSK and/or BSSID unavailable (checked ConnMan/sysfs + CLI flags); configure via /var/lib/connman/settings or -ssid/-psk/-bssid")
+	}
+
+	select {
+	case <-quitCh:
+		logInfof("Shutting down mgu-bt-bridge...")
+		cleanup()
+		return false, nil
+	case err := <-usbErrCh:
+		if cfg.usbPoll > 0 {
+			logWarnf("[USB] USB transport disconnected (%v); waiting for adapter reconnect...", err)
+		} else {
+			logErrorf("USB transport disconnected (%v), exiting for service restart...", err)
+		}
+		cleanup()
+		return cfg.usbPoll > 0, nil
+	}
+}
+
 func main() {
 	vid := flag.String("vid", "auto", "USB vendor ID hex, or 'auto' to detect CSR8510 / Realtek RTL8761B(U)")
 	pid := flag.String("pid", "auto", "USB product ID hex, or 'auto'")
+	usbPoll := flag.Duration("usb-poll", 5*time.Second, "Poll interval when waiting for a USB Bluetooth adapter (0=exit immediately)")
+	logExportPoll := flag.Duration("log-export-poll", 5*time.Second, "Poll interval for sentinel USB log export and export requests (0=disabled)")
 	rtlFW := flag.String("rtl-fw", "", "Path to Realtek RTL8761B/BU epatch firmware (.bin/.dat); auto-searched if empty")
 	rtlCfg := flag.String("rtl-cfg", "", "Optional path to Realtek RTL8761B/BU config TLV (.bin); auto-searched if empty")
 	btName := flag.String("name", "auto", "Bluetooth Classic device name ('auto' reads P2PDevice.PeerName from ConnMan)")
@@ -63,199 +393,95 @@ func main() {
 		log.Fatalf("ERR %v", err)
 	}
 	setLogLevel(lvl)
-	verbOn := lvl >= LevelDebug
 
-	usb, err := OpenUSBTransport(*vid, *pid)
-	if err != nil {
-		log.Fatalf("ERR OpenUSBTransport: %v", err)
-	}
-	defer usb.Close()
-	logDebugf("[USB] Opened %s (%s:%s)", usb.devPath, usb.vid, usb.pid)
-
-	hci := NewHCIManager(usb, *keysPath, verbOn)
-	l2cap := NewL2CAPManager(hci, verbOn)
-	sdp := NewSDPServer(l2cap, verbOn)
-	rfcomm := NewRFCOMMManager(l2cap, verbOn)
-	hfp := NewHFPHandler(verbOn, *hfpVGS)
-	aa := NewAAHandler(AAConfig{
-		IP:    *aapdIP,
-		Port:  uint32(*aapdPort),
-		SSID:  *wifiSSID,
-		PSK:   *wifiPSK,
-		BSSID: *wifiBSSID,
-	}, verbOn)
-
-	l2cap.RegisterPSM(l2capPSMSDP, sdp)
-	wbsActive := *wbs && usb.SupportsWBS()
-	hfp.SetWBSEnabled(wbsActive)
-	hfp.SetDisablePhoneNREC(!*hfpNREC)
-	if wbsActive {
-		logDebugf("[HFP] Wideband Speech (mSBC 16 kHz) enabled (AT+BAC=1,2)")
-	} else {
-		logDebugf("[HFP] Narrowband Speech (CVSD 8 kHz) only (wbs=%v, supportsWBS=%v)", *wbs, usb.SupportsWBS())
-	}
-
-	l2cap.RegisterPSM(l2capPSMRFCOMM, rfcomm)
-	rfcomm.RegisterChannel(1, aa)
-	rfcomm.RegisterChannel(2, hfp)
-
-	audio := NewAudioBridge(AudioConfig{
-		Enabled:     *scoAudio,
-		SourceID:    uint16(*amSource),
-		SinkID:      uint16(*amSink),
-		CapSourceID: uint16(*amCapSource),
-		CapSinkID:   uint16(*amCapSink),
-		PlayDev:     *amPlayDev,
-		CapDev:      *amCapDev,
-		SCOAlt:      uint8(*scoAlt),
-		SCOTXLen:    uint16(*scoTXLen),
-		ScriptDir:   *scriptDir,
-		PythonBin:   *pythonBin,
-		NodeBin:     *nodeBin,
-	}, usb)
-
-	hfp.OnCodecSelected = func(codec uint8) {
-		if err := hci.SetVoiceCodec(codec); err != nil {
-			logErrorf("[HCI] ERR SetVoiceCodec(%d): %v", codec, err)
-		}
+	cfg := bridgeConfig{
+		vid:          *vid,
+		pid:          *pid,
+		usbPoll:      *usbPoll,
+		rtlFW:        *rtlFW,
+		rtlCfg:       *rtlCfg,
+		btName:       *btName,
+		aapdIP:       *aapdIP,
+		aapdPort:     *aapdPort,
+		wifiSSID:     *wifiSSID,
+		wifiPSK:      *wifiPSK,
+		wifiBSSID:    *wifiBSSID,
+		keysPath:     *keysPath,
+		autoConnect:  *autoConnect,
+		autoInterval: *autoInterval,
+		autoWindow:   *autoWindow,
+		scoAudio:     *scoAudio,
+		amSource:     *amSource,
+		amSink:       *amSink,
+		amCapSource:  *amCapSource,
+		amCapSink:    *amCapSink,
+		amPlayDev:    *amPlayDev,
+		amCapDev:     *amCapDev,
+		scoAlt:       *scoAlt,
+		scoTXLen:     *scoTXLen,
+		wbs:          *wbs,
+		hfpVGS:       *hfpVGS,
+		hfpNREC:      *hfpNREC,
+		scriptDir:    *scriptDir,
+		pythonBin:    *pythonBin,
+		nodeBin:      *nodeBin,
+		pwfWatch:     *pwfWatch,
+		pwfMaxPark:   *pwfMaxPark,
+		pwfDebounce:  *pwfDebounce,
+		pwfPoll:      *pwfPoll,
+		pwfUID:       *pwfUID,
+		pwfConfig:    *pwfConfig,
+		aaMinPWF:     *aaMinPWF,
+		aaKeyGate:    *aaKeyGate,
+		btnWatch:     *btnWatch,
+		telSnapback:  *telSnapback,
 	}
 
-	hci.OnL2CAPPDU = l2cap.HandlePDU
-	hci.OnACLDisconnected = func(handle uint16, reason byte) {
-		audio.StopCall()
-		l2cap.HandleDisconnect(handle)
-	}
-	hci.OnSCOConnected = func(handle uint16, txPktLen uint16, rxPktLen uint16) {
-		codec := hci.VoiceCodec()
-		go audio.StartCall(handle, txPktLen, codec)
-	}
-	hci.OnSCODisconnected = func(handle uint16, reason byte) {
-		audio.StopCall()
-	}
-	hci.OnACLAuthenticated = func(handle uint16, addr [6]byte) {
-		logDebugf("[AUTO] Authenticated with %s -> querying HFP AG SDP...", formatBDAddr(addr))
-		agCh, err := sdp.QueryHFPAGChannel(handle)
-		if err != nil {
-			logWarnf("[AUTO] SDP HFP AG query failed: %v", err)
-			return
-		}
-		logDebugf("[AUTO] Found phone HFP AG on RFCOMM channel %d -> connecting HFP...", agCh)
-		if err := rfcomm.ConnectChannel(handle, agCh, hfp); err != nil {
-			logWarnf("[AUTO] HFP RFCOMM connect failed: %v", err)
-		}
-	}
-
-	stopCh := make(chan struct{})
-	usbErrCh := make(chan error, 2)
-	onUSBErr := func(err error) {
-		select {
-		case usbErrCh <- err:
-		default:
-		}
-	}
-	go usb.ReadEvents(stopCh, hci.HandleEvent, onUSBErr)
-	go usb.ReadACL(stopCh, hci.HandleACL, onUSBErr)
-
-	if err := EnsureRealtekFirmware(hci, *rtlFW, *rtlCfg); err != nil {
-		close(stopCh)
-		log.Fatalf("ERR Realtek firmware init: %v", err)
-	}
-	resolvedName := resolveBTName(*btName, "")
-	if err := hci.Init(resolvedName, defaultCOD); err != nil {
-		close(stopCh)
-		log.Fatalf("ERR HCI Init: %v", err)
-	}
-
-	var onVehicleCondition func(state int, name string)
-	var onKeySearch func(state int, name string)
-	var onPWFFailOpen func()
-	keyGateActive := *pwfWatch && *aaMinPWF > 0 && *aaKeyGate
-	if *pwfWatch && *aaMinPWF > 0 {
-		hci.SetAAAllowed(false)
-		aa.SetAllowed(false)
-		logDebugf("[AA] Key/ignition gate active (VehicleCondition >= %d, or WOHNEN>=5 with interior key-fob=%v)", *aaMinPWF, *aaKeyGate)
-		var gateKnown, prevAllowed bool
-		var pwfState, keyState int
-		pwfName, keyName := "UNKNOWN", "UNKNOWN"
-		setAAGate := func(allowed bool, reason string) {
-			hci.SetAAAllowed(allowed)
-			aa.SetAllowed(allowed)
-			if !gateKnown || prevAllowed != allowed {
-				gateKnown = true
-				prevAllowed = allowed
-				logInfof("[AA] Gate -> allowed=%v (%s)", allowed, reason)
-			}
-		}
-		evalGate := func() {
-			allowed := shouldAllowAA(*aaMinPWF, *aaKeyGate, pwfState, keyState)
-			setAAGate(allowed, fmt.Sprintf("PWF=%d %s, Key=%d %s", pwfState, pwfName, keyState, keyName))
-		}
-		onVehicleCondition = func(state int, name string) {
-			pwfState, pwfName = state, name
-			evalGate()
-		}
-		onKeySearch = func(state int, name string) {
-			keyState, keyName = state, name
-			evalGate()
-		}
-		onPWFFailOpen = func() {
-			setAAGate(true, "PWF watcher unavailable; failing open")
-		}
-	}
-
-	if *autoConnect {
-		go hci.AutoConnectLoop(stopCh, *autoInterval, *autoWindow)
-	}
-	if *pwfWatch || *btnWatch || keyGateActive {
-		go StartPWFWatcher(stopCh, PWFConfig{
-			Enabled:            *pwfWatch,
-			MaxParkState:       *pwfMaxPark,
-			Debounce:           *pwfDebounce,
-			PollInterval:       *pwfPoll,
-			KeyEnabled:         keyGateActive,
-			BtnEnabled:         *btnWatch,
-			BtnDebug:           lvl >= LevelTrace,
-			TelSnapback:        *btnWatch && *telSnapback,
-			UID:                uint32(*pwfUID),
-			GID:                uint32(*pwfUID),
-			ConfigPath:         *pwfConfig,
-			ScriptDir:          *scriptDir,
-			NodeBin:            *nodeBin,
-			OnVehicleCondition: onVehicleCondition,
-			OnKeySearch:        onKeySearch,
-			OnFailOpen:         onPWFFailOpen,
-			OnPhoneButton: func(btn, state string) {
-				if btn == "TEL" && state == "DOWN" {
-					action := hfp.HandlePhoneButton(hci.HasActiveSCO())
-					if action == "answer" || action == "hangup" {
-						logInfof("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
-					} else {
-						logDebugf("[BTN] Steering-wheel %s (%s) -> HFP action=%s", btn, state, action)
-					}
-				}
-			},
-		}, hci, verbOn)
-	}
-
-	resolvedSSID, resolvedPSK, resolvedBSSID := aa.cfg.resolveWifi()
-	logInfof("mgu-bt-bridge READY (usb=%s:%s bt=%q wifi=%q bssid=%s aapd=%s:%d wbs=%v log=%s)",
-		usb.vid, usb.pid, resolvedName, resolvedSSID, resolvedBSSID, *aapdIP, *aapdPort, wbsActive, lvl)
-	if resolvedPSK == "" || resolvedBSSID == "" || resolvedBSSID == "00:00:00:00:00:00" {
-		logWarnf("[AA] WARN Wi-Fi Direct PSK and/or BSSID unavailable (checked ConnMan/sysfs + CLI flags); configure via /var/lib/connman/settings or -ssid/-psk/-bssid")
-	}
-
+	quitCh := make(chan struct{})
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case <-sigCh:
-		logInfof("Shutting down mgu-bt-bridge...")
-		audio.StopCall()
-		close(stopCh)
-	case err := <-usbErrCh:
-		logErrorf("USB transport disconnected (%v), exiting for service restart...", err)
-		audio.StopCall()
-		close(stopCh)
-		usb.Close()
-		os.Exit(1)
+	go func() {
+		<-sigCh
+		close(quitCh)
+	}()
+
+	var exportWg sync.WaitGroup
+	if *logExportPoll > 0 {
+		exportWg.Add(1)
+		go func() {
+			defer exportWg.Done()
+			StartUSBLogExporter(quitCh, *logExportPoll)
+		}()
+	}
+	defer exportWg.Wait()
+
+	for {
+		usb, err := waitForUSBTransport(quitCh, cfg.vid, cfg.pid, cfg.usbPoll, OpenUSBTransport)
+		if err != nil {
+			if errors.Is(err, errShuttingDown) {
+				logInfof("Shutting down mgu-bt-bridge...")
+				return
+			}
+			log.Fatalf("ERR OpenUSBTransport: %v", err)
+		}
+
+		retry, sessionErr := runBridgeSession(quitCh, cfg, lvl, usb)
+		if sessionErr != nil {
+			if !retry || cfg.usbPoll <= 0 {
+				log.Fatalf("ERR %v", sessionErr)
+			}
+			logWarnf("[USB] WARN %v; retrying in %v...", sessionErr, cfg.usbPoll)
+			if sleepOrStop(quitCh, cfg.usbPoll) {
+				logInfof("Shutting down mgu-bt-bridge...")
+				return
+			}
+			continue
+		}
+		if !retry {
+			return
+		}
+		if cfg.usbPoll <= 0 {
+			os.Exit(1)
+		}
 	}
 }
