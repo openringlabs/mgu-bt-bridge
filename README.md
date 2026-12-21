@@ -77,13 +77,23 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 
 ---
 
-## MGU Deployment
+## MGU Installation
+
+### Option 1 — OTA via MGU Store (`openringlabs/m-apps`, Recommended)
+
+`mgu-bt-bridge` is packaged as an installable tool in **[openringlabs/m-apps](https://github.com/openringlabs/m-apps)** (`tools/mgu-bt-bridge/`, `mgu-repo.json`), allowing one-tap installation and over-the-air updates directly from **MGU Store** without manual `scp`/rootfs remounts:
+
+1. In **MGU Store** → **Settings** → **Sources** → **Add source**, add **`openringlabs/m-apps`** (`main` branch).
+2. Select **MGU BT Bridge** (`mgu-bt-bridge`) and tap **Install** (`mgu-store` automatically resolves `mgu-python` and installs into `/var/opt/mgu-bt-bridge/current/`).
+3. *(Realtek RTL8761B/BU adapters only)* Copy `rtl8761bu_fw.bin` (from `linux-firmware`) or `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat` (from Windows `C:\Windows\System32\DriverStore\FileRepository\rtkfilter.inf_*\`) once to `/var/opt/mgu-bt-bridge/`. Both the Realtek firmware and paired Bluetooth keys (`/var/opt/mgu-bt-bridge/link_keys.json`) sit outside `current/` and persist across OTA upgrades. (`CSR8510` adapters need no external firmware file.)
+
+### Option 2 — Manual / Developer Deployment
 
 1. **Copy the binary** to `/var/opt/mgu-bt-bridge/`:
    ```sh
    scp mgu-bt-bridge root@<MGU_IP>:/var/opt/mgu-bt-bridge/mgu-bt-bridge
    ```
-   *(Realtek RTL8761B/BU adapters only)* Also copy `rtl8761bu_fw.bin` (from `linux-firmware`) or `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat` (from Windows `C:\Windows\System32\DriverStore\FileRepository\rtkfilter.inf_*\`) to `/var/opt/mgu-bt-bridge/`, or pass `-rtl-fw /path/to/fw`:
+   *(Realtek RTL8761B/BU adapters only)* Also copy `rtl8761bu_fw.bin` or `rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat` to `/var/opt/mgu-bt-bridge/`, or pass `-rtl-fw /path/to/fw`:
    ```sh
    scp rtl8761b_mp_chip_bt40_fw_asic_rom_patch_new.dat root@<MGU_IP>:/var/opt/mgu-bt-bridge/
    ```
@@ -96,7 +106,7 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
    systemctl enable --now mgu-bt-bridge && \
    mount -o remount,ro /
    ```
-   The unit runs `/var/opt/mgu-bt-bridge/mgu-bt-bridge` with no hardcoded vehicle flags and default `info` logging (major events only). Add `-v` (`debug`) or `-log-level=trace` temporarily when troubleshooting.
+   Both install methods run `mgu-bt-bridge` with no hardcoded vehicle flags and default `info` logging (major events only). Add `-v` (`debug`) or `-log-level=trace` temporarily when troubleshooting.
 3. **View live logs:**
    ```sh
    journalctl -u mgu-bt-bridge -f
@@ -105,6 +115,19 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 > [!NOTE]
 > **Automatic Wi-Fi & BT Configuration:** With default `auto` flags, `mgu-bt-bridge` reads `-name`, `-ssid`, and `-psk` from `/var/lib/connman/settings` (`[P2P]`) and `-bssid` from `/sys/class/net/p2p-wlan0-0/address` on each Android Auto handshake—so passphrase changes are picked up automatically without restarting or editing the service file. Passing explicit values in `/etc/systemd/system/mgu-bt-bridge.service` overrides auto-discovery.
 
+> [!NOTE]
+> **USB Dongle Crash-Loop Protection & Hot-Replug Recovery:** With `-usb-poll=5s` (default), `mgu-bt-bridge` waits cleanly in-process if the USB Bluetooth adapter is absent at boot or unplugged at runtime instead of exiting repeatedly every 5 s (which would trip `systemd`'s 20-start failure lockout / OTA rollback). Re-inserting the dongle automatically reloads firmware (if Realtek), re-initializes HCI/L2CAP/SDP/RFCOMM, and resumes operation.
+
+---
+
+## Sentinel USB Log Exporter
+
+`mgu-bt-bridge` includes a lightweight 5-second background watcher ([logexport.go](logexport.go), `-log-export-poll=5s`) that lets you collect diagnostic logs onto a USB flash drive without SSH access:
+
+- **USB Sentinel Trigger:** Plug in any mounted USB drive (`vfat`/`exfat`/`ntfs`/`ext2–4`) containing an empty marker file named **`MGU_EXPORT_LOGS`** or **`MGU_EXPORT_LOGS.txt`** in its root folder. Once per USB insertion, the exporter temporarily remounts read-only mounts as `rw` if needed, exports logs to `mgu_logs_YYYYMMDD_HHMMSS/`, syncs, and restores `ro`.
+- **On-Demand IPC Trigger:** Any local app (e.g. an export button in an OAP app) or shell session can create `/dev/shm/mgu-log-export.req`; status JSON is written to `/dev/shm/mgu-log-export.status`.
+- **Exported Contents:** `mgu-bt-bridge.log`, `cluster-render.journal.log`, `store_services.log` (`mgu-updater`, `mgu-deploy`, `mgu-render`, `mgu-uplink`, `iteriodev-drplay`, `iteriodev-driverec-rx`), `bmw_internal_services.log` (`aapd`, `carplay`, `devicemanager`, `wicome`, `HmiMain3D`, `oapcontroller`, `connman`, `mdnsd`, `vsomeipd`), `system_errors.log`, `dmesg.log`, `system_snapshot.txt`, `/var/opt/cluster-render/log/cluster-render.log`, `/tmp/mgu-updater.log*`, `/var/opt/public/oap/*/data/*.log*`, and `EXPORT_SUMMARY.txt`.
+
 ---
 
 ## Key CLI Flags
@@ -112,6 +135,8 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `-vid` / `-pid` | `auto` / `auto` | USB VID/PID hex, or `auto` for CSR8510 / Realtek RTL8761B(U) |
+| `-usb-poll` | `5s` | In-process poll interval waiting for USB adapter / hot-replug (`0` = exit immediately on error) |
+| `-log-export-poll` | `5s` | Poll interval for USB `MGU_EXPORT_LOGS(.txt)` sentinel markers & `/dev/shm/mgu-log-export.req` (`0` = disabled) |
 | `-rtl-fw` / `-rtl-cfg` | empty (auto-search) | Optional explicit path to Realtek epatch firmware & config TLV |
 | `-name` | `auto` | Bluetooth Classic advertised device name (`auto` reads `P2PDevice.PeerName` from `/var/lib/connman/settings`, fallback `BMW MGU`) |
 | `-ssid` / `-psk` / `-bssid` | `auto` | Vehicle Wi-Fi Direct AP credentials handed to Android Auto (`auto` reads `/var/lib/connman/settings` + `p2p-wlan0-0` dynamically on each handshake) |
