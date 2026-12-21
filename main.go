@@ -13,6 +13,7 @@ import (
 )
 
 const (
+	appVersion = "2.0.1"
 	defaultCOD = 0x6C0420 // Car Audio / Hands-Free Telephony
 )
 
@@ -320,8 +321,8 @@ func runBridgeSession(quitCh <-chan struct{}, cfg bridgeConfig, lvl LogLevel, us
 	}
 
 	resolvedSSID, resolvedPSK, resolvedBSSID := aa.cfg.resolveWifi()
-	logInfof("mgu-bt-bridge READY (usb=%s:%s bt=%q wifi=%q bssid=%s aapd=%s:%d wbs=%v log=%s)",
-		usb.vid, usb.pid, resolvedName, resolvedSSID, resolvedBSSID, cfg.aapdIP, cfg.aapdPort, wbsActive, lvl)
+	logInfof("mgu-bt-bridge v%s READY (usb=%s:%s bt=%q wifi=%q bssid=%s aapd=%s:%d wbs=%v log=%s)",
+		appVersion, usb.vid, usb.pid, resolvedName, resolvedSSID, resolvedBSSID, cfg.aapdIP, cfg.aapdPort, wbsActive, lvl)
 	if resolvedPSK == "" || resolvedBSSID == "" || resolvedBSSID == "00:00:00:00:00:00" {
 		logWarnf("[AA] WARN Wi-Fi Direct PSK and/or BSSID unavailable (checked ConnMan/sysfs + CLI flags); configure via /var/lib/connman/settings or -ssid/-psk/-bssid")
 	}
@@ -343,6 +344,7 @@ func runBridgeSession(quitCh <-chan struct{}, cfg bridgeConfig, lvl LogLevel, us
 }
 
 func main() {
+	showVer := flag.Bool("version", false, "Print version and exit")
 	vid := flag.String("vid", "auto", "USB vendor ID hex, or 'auto' to detect CSR8510 / Realtek RTL8761B(U)")
 	pid := flag.String("pid", "auto", "USB product ID hex, or 'auto'")
 	usbPoll := flag.Duration("usb-poll", 5*time.Second, "Poll interval when waiting for a USB Bluetooth adapter (0=exit immediately)")
@@ -387,6 +389,11 @@ func main() {
 	logLevelFlag := flag.String("log-level", "info", "Log level: error, warn, info, debug, trace")
 	verbose := flag.Bool("v", false, "Shorthand for -log-level=debug")
 	flag.Parse()
+
+	if *showVer {
+		fmt.Printf("mgu-bt-bridge %s\n", appVersion)
+		return
+	}
 
 	lvl, err := resolveEffectiveLogLevel(*logLevelFlag, *verbose)
 	if err != nil {
