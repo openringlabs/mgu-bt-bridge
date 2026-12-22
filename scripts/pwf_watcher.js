@@ -12,9 +12,6 @@
 //   SNAP_READY <configSource>
 //   SNAP_ERR <message>
 //   SNAPBACK <message>
-//   BC_READY <configSource>
-//   BC_WIDGET <seq> <value>
-//   BC_ERR <message>
 //   BTNDBG <field> <json>
 //   BTN_ERR <message>
 //   ERR <message>
@@ -34,7 +31,6 @@ const SWPB_IFACE = "de.bmw.infotainment.controlelements.SteeringWheelPushButton"
 const FCCU_IFACE = "de.bmw.infotainment.controlelements.FrontCCU";
 const HMI_CTX_IFACE = "de.bmw.infotainment.hmi.hmicontext.HMIContext";
 const HMI_CTX_INSTANCE = "HMI_CID";
-const BC_STATE_PATH = "/dev/shm/mgu-bc-state.json";
 const AAP_MGR_IFACE = "de.bmw.infotainment.sdi.aap.androidautoprojectedmanager.AndroidAutoProjectedManager";
 const AAP_MGR_INSTANCE = "AndroidAutoProjectedManagerInst1";
 const AA_VISIBLE_CONTEXT = 21844;
@@ -84,7 +80,6 @@ function parseArgs(argv) {
     fccuConfig: "",
     btnDebug: false,
     telSnapback: false,
-    bc: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -107,12 +102,7 @@ function parseArgs(argv) {
       out.btnDebug = argv[++i] !== "0";
     } else if (a === "--tel-snapback" && i + 1 < argv.length) {
       out.telSnapback = argv[++i] !== "0";
-    } else if (a === "--bc" && i + 1 < argv.length) {
-      out.bc = argv[++i] !== "0";
     }
-  }
-  if (out.bc === null) {
-    out.bc = out.btn;
   }
   return out;
 }
@@ -676,167 +666,64 @@ function startKeySearch(args) {
     });
 }
 
-function extractBCWidget(v) {
-  if (v === undefined || v === null) return null;
-  if (typeof v !== "object") return v;
-  const keys = ["currentICWidget", "widget", "widgetId", "icWidget", "value", "id"];
-  for (let i = 0; i < keys.length; i++) {
-    if (v[keys[i]] !== undefined && v[keys[i]] !== null) {
-      return v[keys[i]];
-    }
-  }
-  const all = Object.keys(v);
-  if (all.length === 1 && v[all[0]] !== undefined) {
-    return v[all[0]];
-  }
-  return JSON.stringify(v);
-}
-
-function writeBCState(widget, raw, seq) {
-  const payload = JSON.stringify({ widget, raw, seq, at: Date.now() }) + "\n";
-  const tmp = BC_STATE_PATH + ".tmp." + process.pid;
-  try {
-    fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o644 });
-    try {
-      fs.chmodSync(tmp, 0o644);
-    } catch (e) {
-      // ignore chmod errors on virtual filesystems
-    }
-    fs.renameSync(tmp, BC_STATE_PATH);
-  } catch (err) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch (e2) {}
-    emit("BC_ERR write: " + (err && err.message ? err.message : String(err)));
-  }
-}
-
-function startHMIContext(args, snapCtrl) {
-  const wantBc = !!args.bc;
-  const wantSnap = !!snapCtrl;
-  if (!wantBc && !wantSnap) return Promise.resolve();
-
-  const attrs = {};
-  if (wantBc) attrs.currentICWidget = "rs";
-  if (wantSnap) attrs.currentGraphicalContext = "rs";
-
+function startTelSnapback(snapCtrl) {
   let hcCfg;
-  let aapCfg = null;
+  let aapCfg;
   try {
-    hcCfg = generateFromCatalog(HMI_CTX_IFACE, attrs, null, HMI_CTX_INSTANCE).cfg;
+    hcCfg = generateFromCatalog(HMI_CTX_IFACE, { currentGraphicalContext: "rs" }, null, HMI_CTX_INSTANCE).cfg;
+    aapCfg = generateFromCatalog(
+      AAP_MGR_IFACE,
+      { isVideoStreaming: "rs" },
+      ["requestProjectedUi"],
+      AAP_MGR_INSTANCE
+    ).cfg;
   } catch (err) {
-    if (wantBc) emit("BC_ERR config: " + (err && err.message ? err.message : String(err)));
-    if (wantSnap) emit("SNAP_ERR config: " + (err && err.message ? err.message : String(err)));
+    emit("SNAP_ERR config: " + (err && err.message ? err.message : String(err)));
     return Promise.resolve();
   }
 
-  if (wantSnap) {
-    try {
-      aapCfg = generateFromCatalog(
-        AAP_MGR_IFACE,
-        { isVideoStreaming: "rs" },
-        ["requestProjectedUi"],
-        AAP_MGR_INSTANCE
-      ).cfg;
-    } catch (err) {
-      emit("SNAP_ERR config: " + (err && err.message ? err.message : String(err)));
-      aapCfg = null;
-    }
-  }
-
-  const hasWidget = wantBc && hcCfg && hcCfg.fields && hcCfg.fields.currentICWidget;
-  const hasCtx = wantSnap && hcCfg && hcCfg.fields && hcCfg.fields.currentGraphicalContext;
-  let lastBcKey = null;
-  let bcSeq = 0;
-
-  function onBCWidget(v) {
-    const widget = extractBCWidget(v);
-    if (widget === null || widget === undefined) return;
-    const key = typeof widget === "object" ? JSON.stringify(widget) : String(widget);
-    if (lastBcKey === null) {
-      lastBcKey = key;
-      bcSeq = 0;
-      writeBCState(widget, v, bcSeq);
-      emit("BC_WIDGET " + bcSeq + " " + key);
-      return;
-    }
-    if (key !== lastBcKey) {
-      lastBcKey = key;
-      bcSeq += 1;
-      writeBCState(widget, v, bcSeq);
-      emit("BC_WIDGET " + bcSeq + " " + key);
-    }
-  }
-
   return nextTick(() => someip.buildProxy(hcCfg, HMI_CTX_INSTANCE).then((px) => px.init().then(() => px)))
+    .then((px) =>
+      nextTick(() =>
+        px.subscribe({
+          name: "currentGraphicalContext",
+          onReceive: (v) => snapCtrl.onGraphicalContext(v),
+        })
+      )
+    )
+    .then(() =>
+      nextTick(() => someip.buildProxy(aapCfg, AAP_MGR_INSTANCE).then((px) => px.init().then(() => px)))
+    )
     .then((px) => {
-      let p = Promise.resolve();
-      if (hasCtx) {
-        p = p.then(() =>
-          nextTick(() =>
-            px.subscribe({
-              name: "currentGraphicalContext",
-              onReceive: (v) => snapCtrl.onGraphicalContext(v),
-            })
-          )
-        );
-      }
-      if (hasWidget) {
-        p = p.then(() =>
-          nextTick(() =>
-            px.subscribe({
-              name: "currentICWidget",
-              onReceive: onBCWidget,
-            })
-          )
-        );
-        if (hcCfg.fields.currentICWidget.getter) {
-          p = p.then(() =>
-            nextTick(() => px.getValue("currentICWidget", 2000).then(onBCWidget).catch(() => {}))
-          );
+      snapCtrl.attachAAP(px);
+      return nextTick(() => {
+        try {
+          return px.subscribeToAvailability((a) => snapCtrl.setAAPAvail(a));
+        } catch (e) {
+          return null;
         }
-        p = p.then(() => {
-          emit("BC_READY catalog");
-        });
-      }
-      return p;
-    })
-    .then(() => {
-      if (!wantSnap || !aapCfg) return null;
-      return nextTick(() => someip.buildProxy(aapCfg, AAP_MGR_INSTANCE).then((px) => px.init().then(() => px)))
-        .then((px) => {
-          snapCtrl.attachAAP(px);
-          return nextTick(() => {
-            try {
-              return px.subscribeToAvailability((a) => snapCtrl.setAAPAvail(a));
-            } catch (e) {
-              return null;
+      })
+        .then(() =>
+          nextTick(() =>
+            px.subscribe({
+              name: "isVideoStreaming",
+              onReceive: (v) => snapCtrl.onStream(v),
+            })
+          )
+        )
+        .then(() => {
+          try {
+            if (px.isAvailable && px.isAvailable()) {
+              snapCtrl.setAAPAvail(true);
             }
-          })
-            .then(() =>
-              nextTick(() =>
-                px.subscribe({
-                  name: "isVideoStreaming",
-                  onReceive: (v) => snapCtrl.onStream(v),
-                })
-              )
-            )
-            .then(() => {
-              try {
-                if (px.isAvailable && px.isAvailable()) {
-                  snapCtrl.setAAPAvail(true);
-                }
-              } catch (e) {
-                // ignore
-              }
-              emit("SNAP_READY catalog");
-            });
+          } catch (e) {
+            // ignore
+          }
+          emit("SNAP_READY catalog");
         });
     })
     .catch((err) => {
-      const msg = err && err.message ? err.message : String(err);
-      if (wantBc) emit("BC_ERR " + msg);
-      if (wantSnap) emit("SNAP_ERR " + msg);
+      emit("SNAP_ERR " + (err && err.message ? err.message : String(err)));
     });
 }
 
@@ -853,8 +740,8 @@ function main() {
   if (args.btn) {
     p = p.then(() => startButtons(args, snapCtrl));
   }
-  if (args.bc || snapCtrl) {
-    p = p.then(() => startHMIContext(args, snapCtrl));
+  if (snapCtrl) {
+    p = p.then(() => startTelSnapback(snapCtrl));
   }
   // Keep event loop alive cleanly until parent stops us via SIGKILL.
   setInterval(() => {}, 60000);

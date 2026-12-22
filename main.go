@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	appVersion = "2.0.1"
+	appVersion = "2.0.2"
 	defaultCOD = 0x6C0420 // Car Audio / Hands-Free Telephony
 )
 

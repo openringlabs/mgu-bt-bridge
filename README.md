@@ -48,7 +48,6 @@ When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding,
   - Bridges `16 kHz` wideband **mSBC** (`+BCS: 2`, transparent `0x0003` HCI voice, [msbc.go](msbc.go) + 23-tap polyphase FIR `dsp.go`) or `8 kHz` **CVSD** (`+BCS: 1` fallback on legacy adapters) <-> `24 kHz` mono `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO`.
 - **BMW SOME/IP Integration** ([pwf.go](pwf.go), [pwf_watcher.js](scripts/pwf_watcher.js), [hfp.go](hfp.go)):
   - Subscribes as `uid=5000` to `SteeringWheelPushButton` (`0xb505`, `statusTelephoneButton`) to answer incoming calls (`ATA`)—including with in-band ringtone SCO—and hang up active/outgoing calls (`AT+CHUP`). When `TEL` is pressed during Android Auto projection and `HmiMain3D` briefly opens the native mobile-devices popup (`visibleContext 20660`), reclaims projection via `AndroidAutoProjectedManager.requestProjectedUi` (`0xfb73`).
-  - Subscribes to `HMIContext.currentICWidget` (`HMI_CID`) and atomically publishes BC stalk changes to `/dev/shm/mgu-bc-state.json`.
   - Subscribes to `VehicleCondition` (`0x1531`) to cleanly disconnect active ACL links and disable scan when parked (`PARKEN` / `STANDFUNKTIONEN`), failing open if unavailable.
 
 ---
@@ -143,7 +142,7 @@ Once the unit has initial setup in place (`aapd` projection gate bypass, `mgu-py
 | `-hfp-nrec` | `false` | Keep phone-side HFP EC/NR enabled (`false` sends `AT+NREC=0` after SLC so only car ECNR runs) |
 | `-am-source` / `-am-sink` | `291` / `1024` | `eSimCallSource` -> `MediaSink_Front` (`274` = `AndroidAutoVoice`) |
 | `-am-play-dev` / `-am-cap-dev` | `smartx:eSimCallSource_CF_24_MONO` / `smartx:eSimCallSink_CF_24_MONO` | SmartX 24 kHz mono ALSA playback/capture devices |
-| `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF), steering-wheel Phone button, and `HMIContext.currentICWidget` BC stalk state |
+| `-pwf-watch` / `-btn-watch` | `true` / `true` | Monitor `VehicleCondition` (PWF) & steering-wheel Phone button |
 | `-tel-snapback` | `true` | Snap back to Android Auto via `AndroidAutoProjectedManager.requestProjectedUi` after steering-wheel `TEL` opens native popup |
 | `-aa-min-pwf` | `7` | Minimum `VehicleCondition` state to start Android Auto without key sensor (`7`=PAD/ignition, `5`=WOHNEN, `0`=disabled) |
 | `-aa-key-gate` | `true` | Allow Android Auto during `WOHNEN` (`5`) when `Vehicle2.statusKeySearch` confirms key fob inside cabin |

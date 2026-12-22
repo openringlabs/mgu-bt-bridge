@@ -443,12 +443,6 @@ func StartPWFWatcher(stopCh <-chan struct{}, cfg PWFConfig, hci *HCIManager, ver
 					logWarnf("[HMI] WARN %s (TEL snap-back disabled; BT/HFP unaffected)", strings.TrimPrefix(line, "SNAP_ERR "))
 				case strings.HasPrefix(line, "SNAPBACK "):
 					logInfof("[HMI] %s", strings.TrimPrefix(line, "SNAPBACK "))
-				case strings.HasPrefix(line, "BC_READY "):
-					logDebugf("[BC] HMIContext currentICWidget publisher active (uid=%d, %s)", cfg.UID, strings.TrimPrefix(line, "BC_READY "))
-				case strings.HasPrefix(line, "BC_ERR "):
-					logWarnf("[BC] WARN %s (cluster BC state publisher disabled; BT/HFP unaffected)", strings.TrimPrefix(line, "BC_ERR "))
-				case strings.HasPrefix(line, "BC_WIDGET "):
-					logDebugf("[BC] Widget update: %s", strings.TrimPrefix(line, "BC_WIDGET "))
 				case strings.HasPrefix(line, "BTNDBG "):
 					logTracef("[BTN-DBG] %s", strings.TrimPrefix(line, "BTNDBG "))
 				case strings.HasPrefix(line, "ERR "):
