@@ -39,9 +39,9 @@ flowchart LR
 When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding, factory Wireless Android Auto and Bluetooth hands-free calling fail even though Wi-Fi (`brcmfmac`), `aapd`, `AudioManager`, and `SmartXbar` still run normally.
 
 `mgu-bt-bridge` attaches directly to a **CSR8510** or **Realtek RTL8761B/RTL8761BU** USB dongle via `/dev/bus/usb` (`usbfs`) and implements:
-- **HCI / ACL / Link Keys & Firmware Loader** ([hci.go](hci.go), [rtl.go](rtl.go)): Auto-detects CSR8510 or Realtek controllers (`0x005d`), uploads Realtek epatch firmware (`0xfc6d` / `0xfc20`) in userspace when booting in ROM mode, handles legacy PIN `0000` or SSP pairing + persistent link keys (`link_keys.json`), windowed auto-connect paging, and PWF park disconnect.
+- **HCI / ACL / Link Keys & Firmware Loader** ([hci.go](hci.go), [rtl.go](rtl.go)): Auto-detects CSR8510 or Realtek controllers (`0x005d`), uploads Realtek epatch firmware (`0xfc6d` / `0xfc20`) in userspace when booting in ROM mode, waits cleanly in-process for dongle hot-replug (`-usb-poll=5s` default), handles legacy PIN `0000` or SSP pairing + persistent link keys (`link_keys.json`), windowed auto-connect paging, and PWF park disconnect.
 - **L2CAP, SDP & RFCOMM** ([l2cap.go](l2cap.go), [sdp.go](sdp.go), [rfcomm.go](rfcomm.go)): Advertises **HFP Hands-Free (`0x111E`, Ch 2)** and **Android Auto Wireless (`4de17a00-52cb-11e6-bdf4-0800200c9a66`, Ch 1)**.
-- **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct, dynamically reading `P2PDevice.SsidPostfix`/`Passphrase` from `/var/lib/connman/settings` and `p2p-wlan0-0` MAC from sysfs on each handshake (unless explicitly overridden).
+- **Android Auto Wi-Fi Handoff** ([aa.go](aa.go)): Handles `WifiStartRequest` / `WifiInfoRequest` / `WifiInfoResponse` to point Android Auto at `aapd` (`172.16.222.97:7612`) over MGU Wi-Fi Direct. With default `auto` flags (`-name`, `-ssid`, `-psk`, `-bssid`), reads `/var/lib/connman/settings` (`[P2P]`) and `/sys/class/net/p2p-wlan0-0/address` on each handshake—picking up passphrase changes automatically unless explicitly overridden.
 - **Full-Duplex Call Audio** ([audio.go](audio.go), [usb.go](usb.go), [am_helper.js](scripts/am_helper.js), [am_alsa_bridge.py](scripts/am_alsa_bridge.py)):
   - Claims USB Interface `1` isochronous SCO (`0x83`/`0x03`, auto `alt 2` `17 B/ms` for CVSD; `alt 3`/`4`/`5` up to `49 B/ms` for RTL8761BU eSCO & wideband `mSBC`).
   - Connects `AudioManager` (`0xB020`) via `/usr/bin/node` + `/usr/lib/someip.node` (`uid=13006`) using **`eSimCallSource` (`291`) -> `MediaSink_Front` (`1024`)** (`Telephony Supersede`, pauses FM/DAB Radio during calls and leaves `aapd`'s Gemini/Assistant SmartX devices isolated).
@@ -59,7 +59,7 @@ When the internal Broadcom BCM89359 UART Bluetooth transceiver stops responding,
   - **CSR8510 (`0a12:0001`)**, e.g. **TP-Link UB400 (CSR8510 A10, BT 4.0)** — plug-and-play from internal ROM (no external firmware file needed).
   - **Realtek RTL8761B / RTL8761BU** (`2357:0604` **TP-Link UB500/UB5A**, `0bda:8771`, `0b05:190e` **ASUS USB-BT500**, etc.) — live-verified on MGU with `type=2` eSCO (`alt 3`, `72 B` USB SCO framing) + SSP; boots in ROM mode (`0x8761`) and loads the Realtek epatch firmware from disk (see deployment step below).
   - *Note:* Older `Rev=1.34` BT 2.0 CSR dongles force `type=0` narrowband CVSD (`8 kHz`); BT 4.0+ hardware (`CSR8510 A10` or `RTL8761BU`) supports eSCO (`linkType=2`) cleanly ([enhancement-plan.md](enhancement-plan.md)).
-- **Android Auto Projection Gate:** Stock `/usr/bin/aapd` remains in `Idle` without native `devicemanager` BT events; deploy a patched `/var/opt/hdshare/aapd_test` binary (`Idle` checks at `0x1650d8` and `0x164fa8` NOPed -> `90 90`, firmware-version dependent) via a `systemd` override rather than overwriting `/usr/bin/aapd`.
+- **Android Auto Projection Gate:** Stock `aapd` remains in `Idle` without native `devicemanager` BT events, so Wireless Android Auto projection requires an `aapd` gate bypass on the MGU (handled separately from `mgu-bt-bridge`).
 
 ---
 
@@ -107,17 +107,11 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -v ./...
 
 ### Over-the-Air Updates via MGU Store (`openringlabs/m-apps`)
 
-Once the unit has initial setup in place (`aapd` patch, `mgu-python`, and any Realtek firmware in `/var/opt/mgu-bt-bridge/`), **`mgu-bt-bridge` is packaged in [openringlabs/m-apps](https://github.com/openringlabs/m-apps)** (`tools/mgu-bt-bridge/`, `mgu-repo.json`) for subsequent OTA upgrades from **MGU Store**:
+Once the unit has initial setup in place (`aapd` projection gate bypass, `mgu-python`, and any Realtek firmware in `/var/opt/mgu-bt-bridge/`), **`mgu-bt-bridge` is packaged in [openringlabs/m-apps](https://github.com/openringlabs/m-apps)** (`tools/mgu-bt-bridge/`, `mgu-repo.json`) for subsequent OTA upgrades from **MGU Store**:
 
 1. In **MGU Store** → **Settings** → **Sources** → **Add source**, add **`openringlabs/m-apps`** (`main` branch).
 2. Remove the manual `/etc/systemd/system/mgu-bt-bridge.service` (keeping `/var/opt/mgu-bt-bridge/link_keys.json` and any `.dat`/`.bin` Realtek firmware) and install **MGU BT Bridge** (`mgu-bt-bridge`) from MGU Store (`mgu-store` installs under `/var/opt/mgu-bt-bridge/current/` and auto-resolves `mgu-python`).
 3. Paired Bluetooth keys (`/var/opt/mgu-bt-bridge/link_keys.json`) and Realtek firmware sit outside `current/` and persist across future OTA updates. (`CSR8510` adapters need no external firmware file.)
-
-> [!NOTE]
-> **Automatic Wi-Fi & BT Configuration:** With default `auto` flags, `mgu-bt-bridge` reads `-name`, `-ssid`, and `-psk` from `/var/lib/connman/settings` (`[P2P]`) and `-bssid` from `/sys/class/net/p2p-wlan0-0/address` on each Android Auto handshake—so passphrase changes are picked up automatically without restarting or editing the service file. Passing explicit values in `/etc/systemd/system/mgu-bt-bridge.service` overrides auto-discovery.
-
-> [!NOTE]
-> **USB Dongle Crash-Loop Protection & Hot-Replug Recovery:** With `-usb-poll=5s` (default), `mgu-bt-bridge` waits cleanly in-process if the USB Bluetooth adapter is absent at boot or unplugged at runtime instead of exiting repeatedly every 5 s (which would trip `systemd`'s 20-start failure lockout / OTA rollback). Re-inserting the dongle automatically reloads firmware (if Realtek), re-initializes HCI/L2CAP/SDP/RFCOMM, and resumes operation.
 
 ---
 
